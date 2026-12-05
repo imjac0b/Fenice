@@ -3,6 +3,7 @@
 //! The Phoenix host gates access behind the `2026-11-phoenix-app-access` experiment. The patch finds
 //! the one function that references the experiment's table entry and makes it return `Some(true)`.
 
+mod elf;
 mod macho;
 mod pe;
 
@@ -27,6 +28,20 @@ impl Arch {
         match self {
             Arch::Arm64 => 0xAA64,
             Arch::X64 => 0x8664,
+        }
+    }
+
+    fn elf_machine(self) -> u16 {
+        match self {
+            Arch::Arm64 => 0xB7,
+            Arch::X64 => 0x3E,
+        }
+    }
+
+    fn elf_relative_type(self) -> u64 {
+        match self {
+            Arch::Arm64 => 1027,
+            Arch::X64 => 8,
         }
     }
 
@@ -60,6 +75,7 @@ struct Image<'a> {
     code: Section,
     rodata: Section,
     data_segments: Vec<Section>,
+    relocations: Vec<(u64, u64)>,
     decode_pointer: Box<dyn Fn(u64) -> Option<u64> + 'a>,
     find_function: FunctionLookup<'a>,
 }
@@ -77,6 +93,7 @@ pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<usize> {
             Image {
                 rodata: pe.section(".rdata", false)?,
                 data_segments: pe.data_sections(),
+                relocations: Vec::new(),
                 // PE stores absolute pointers in the image.
                 decode_pointer: Box::new(Some),
                 find_function: pe.clone().function_lookup(code.clone())?,
@@ -93,12 +110,27 @@ pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<usize> {
             Image {
                 rodata: macho.section("__TEXT,__const", false)?,
                 data_segments: macho.data_segments.clone(),
+                relocations: Vec::new(),
                 decode_pointer: Box::new(move |value| decoder.decode_pointer(value)),
                 find_function: macho.function_lookup(code.clone())?,
                 code,
             }
+        } else if bytes.starts_with(b"\x7fELF") {
+            let elf = std::rc::Rc::new(elf::Elf::parse(bytes)?);
+            if elf.machine != arch.elf_machine() {
+                bail!("Phoenix host ELF architecture does not match {}.", arch.name());
+            }
+            let code = elf.section(".text", true)?;
+            Image {
+                rodata: elf.section(".rodata", false)?,
+                data_segments: elf.data_segments(),
+                relocations: elf.relative_relocations(arch.elf_relative_type())?,
+                decode_pointer: Box::new(Some),
+                find_function: elf.clone().function_lookup(code.clone())?,
+                code,
+            }
         } else {
-            bail!("The Phoenix host is neither a Mach-O nor a PE executable.");
+            bail!("The Phoenix host is not a Mach-O, PE, or ELF executable.");
         };
 
         let slots = experiment_slots(bytes, &image)?;
@@ -158,6 +190,26 @@ fn experiment_slots(bytes: &[u8], image: &Image) -> Result<HashSet<u64>> {
             offset += 8;
         }
     }
+    // ELF64 RELA stores some pointers only as relocation addends.
+    for &(address, addend) in &image.relocations {
+        if !strings.contains(&addend) || address % 8 != 0 {
+            continue;
+        }
+        let mapped = image.data_segments.iter().any(|segment| {
+            let Some(offset) = address.checked_sub(segment.address) else {
+                return false;
+            };
+            let offset = offset as usize;
+            let data = &bytes[segment.range.clone()];
+            offset + 16 <= data.len()
+                && read_u32(data, offset + 8) == Some(name.len() as u32)
+                && read_u32(data, offset + 12) == Some(0)
+        });
+        if mapped {
+            slots.insert(address);
+        }
+    }
+
     if slots.is_empty() {
         bail!("Missing Phoenix host table for experiment {EXPERIMENT}.");
     }

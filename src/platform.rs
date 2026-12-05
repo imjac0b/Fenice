@@ -34,7 +34,13 @@ impl Arch {
 }
 
 /// The platform name in Discord's Phoenix manifest.
-pub const MANIFEST_PLATFORM: &str = if cfg!(target_os = "macos") { "osx" } else { "win" };
+pub const MANIFEST_PLATFORM: &str = if cfg!(target_os = "macos") {
+    "osx"
+} else if cfg!(target_os = "linux") {
+    "linux"
+} else {
+    "win"
+};
 
 /// The Phoenix host executables inside the package's `files/` tree, either of which may be present.
 pub const EXECUTABLES: &[&str] = if cfg!(target_os = "macos") {
@@ -42,6 +48,8 @@ pub const EXECUTABLES: &[&str] = if cfg!(target_os = "macos") {
         "Discord Development.app/Contents/MacOS/Discord Development",
         "Discord Phoenix.app/Contents/MacOS/Discord",
     ]
+} else if cfg!(target_os = "linux") {
+    &["bin/DiscordDevelopment", "bin/discord-phoenix"]
 } else {
     &["DiscordDevelopment.exe", "Discord.exe"]
 };
@@ -78,6 +86,10 @@ pub fn host_arch() -> Arch {
             (false, _) => Arch::X64,
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(target_arch = "aarch64") { Arch::Arm64 } else { Arch::X64 }
+    }
 }
 
 // MARK: - Install locations
@@ -96,6 +108,14 @@ pub fn install_dir() -> PathBuf {
         .join("Discord Phoenix")
 }
 
+/// Where Fenice installs Phoenix on Linux: a per-user folder under `~/.local/share`.
+#[cfg(target_os = "linux")]
+pub fn install_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("discord-phoenix")
+}
+
 /// Candidate install paths, the first one that exists counts as installed.
 pub fn installed_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -105,7 +125,7 @@ pub fn installed_candidates() -> Vec<PathBuf> {
             .map(|name| applications().join(name))
             .collect()
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         vec![install_dir()]
     }
@@ -116,7 +136,7 @@ pub fn is_installed(path: &Path) -> bool {
     {
         path.is_dir()
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         main_executable(path).is_some()
     }
@@ -132,14 +152,14 @@ pub fn foreign_version(path: &Path) -> Option<String> {
             .as_string()
             .map(str::to_owned)
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = path;
         None
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn main_executable(dir: &Path) -> Option<PathBuf> {
     EXECUTABLES.iter().map(|name| dir.join(name)).find(|path| path.is_file())
 }
@@ -151,7 +171,7 @@ pub fn open(path: &Path) -> Result<()> {
     {
         Command::new("/usr/bin/open").arg(path).spawn()?;
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         let exe = main_executable(path).context("Phoenix's executable is missing.")?;
         Command::new(&exe).current_dir(path).spawn()?;
@@ -170,6 +190,10 @@ pub fn reveal(path: &Path) -> Result<()> {
         let mut select = std::ffi::OsString::from("/select,");
         select.push(target);
         Command::new("explorer.exe").arg(select).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(path).spawn()?;
     }
     Ok(())
 }
@@ -239,6 +263,23 @@ pub fn create_shortcut(install: &Path) -> Result<()> {
     if !status.success() {
         bail!("Could not create the Start Menu shortcut.");
     }
+    Ok(())
+}
+
+/// Adds a `.desktop` entry so Phoenix appears in Linux application launchers.
+#[cfg(target_os = "linux")]
+pub fn create_desktop_entry(install: &Path) -> Result<()> {
+    let exe = main_executable(install).context("Phoenix's executable is missing.")?;
+    let apps = dirs::data_local_dir()
+        .context("No local data folder.")?
+        .join("applications");
+    std::fs::create_dir_all(&apps)?;
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Discord Phoenix\nExec=\"{}\"\nPath={}\nCategories=Network;InstantMessaging;\n",
+        exe.display(),
+        install.display(),
+    );
+    std::fs::write(apps.join("discord-phoenix.desktop"), entry)?;
     Ok(())
 }
 

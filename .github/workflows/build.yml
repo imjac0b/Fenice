@@ -24,9 +24,23 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             run_tests: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            run_tests: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev \
+            libx11-dev libx11-xcb-dev libwayland-dev libvulkan-dev \
+            libfontconfig1-dev pkg-config libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -50,6 +64,11 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }}
           Copy-Item target/${{ matrix.target }}/release/fenice.exe Fenice-${{ matrix.target }}.exe
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          tar -czf Fenice-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release fenice
       - uses: actions/upload-artifact@v4
         with:
           name: Fenice-${{ matrix.target }}

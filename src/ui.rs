@@ -16,7 +16,13 @@ use crate::platform::{self, Arch};
 
 actions!(fenice, [CheckForUpdates, Install, Quit]);
 
-const REVEAL_LABEL: &str = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Explorer" };
+const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(target_os = "linux") {
+    "Show in Files"
+} else {
+    "Show in Explorer"
+};
 
 struct Installed {
     path: PathBuf,
@@ -625,7 +631,13 @@ impl Render for Fenice {
             .p(px(24.))
             .bg(theme.background)
             .text_color(theme.text)
-            .font_family(if cfg!(target_os = "macos") { ".SystemUIFont" } else { "Segoe UI" })
+            .font_family(if cfg!(target_os = "macos") {
+                ".SystemUIFont"
+            } else if cfg!(target_os = "linux") {
+                "sans-serif"
+            } else {
+                "Segoe UI"
+            })
             .child(self.render_header(theme))
             .child(self.render_status_card(theme, cx))
             .child(self.render_versions(theme))

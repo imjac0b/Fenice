@@ -225,6 +225,8 @@ mod tests {
             ("osx", Arch::X64, &["Discord Development.app/Contents/MacOS/Discord Development", "Discord Phoenix.app/Contents/MacOS/Discord"][..]),
             ("win", Arch::X64, &["DiscordDevelopment.exe", "Discord.exe"][..]),
             ("win", Arch::Arm64, &["DiscordDevelopment.exe", "Discord.exe"][..]),
+            ("linux", Arch::X64, &["bin/DiscordDevelopment", "bin/discord-phoenix"][..]),
+            ("linux", Arch::Arm64, &["bin/DiscordDevelopment", "bin/discord-phoenix"][..]),
         ];
         let handles: Vec<_> = targets
             .into_iter()

@@ -93,7 +93,7 @@ fn create_workspace() -> Result<Workspace> {
     Ok(Workspace(path))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn create_workspace() -> Result<Workspace> {
     // Stage next to the install folder so the final move is a rename.
     let install = platform::install_dir();
@@ -138,7 +138,7 @@ fn place(
     Ok(installed)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn place(
     staging: &Path,
     workspace: &Path,
@@ -151,7 +151,10 @@ fn place(
     platform::quit_running(&destination)?;
     replace(&destination, staging, workspace)?;
     // A missing shortcut doesn't make the install fail: Phoenix is still there and Fenice can open it.
+    #[cfg(windows)]
     let _ = platform::create_shortcut(&destination);
+    #[cfg(target_os = "linux")]
+    let _ = platform::create_desktop_entry(&destination);
     Ok(vec![destination])
 }
 
@@ -186,7 +189,7 @@ fn move_dir(from: &Path, to: &Path) -> Result<()> {
             anyhow::ensure!(status.success(), "ditto exited with {status}");
             Ok(())
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         Err(error) => Err(error.into()),
     }
 }

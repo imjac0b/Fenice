@@ -1,13 +1,13 @@
 # Fenice
 
-A macOS and Windows app that installs and updates Discord Phoenix. It's written in Rust with [gpui](https://www.gpui.rs).
+A macOS, Windows, and Linux app that installs and updates Discord Phoenix. It's written in Rust with [gpui](https://www.gpui.rs).
 
 Fenice downloads the latest Phoenix desktop build from Discord's own update server, patches out the account access gate, and moves it into place. The Phoenix build is otherwise unchanged.
 
-| | macOS | Windows |
-|---|---|---|
-| Installs to | `/Applications` | `%LOCALAPPDATA%\Programs\Discord Phoenix`, plus a Start Menu shortcut |
-| Host patched | Mach-O (arm64, x86_64) | PE (x64, ARM64) |
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| Installs to | `/Applications` | `%LOCALAPPDATA%\Programs\Discord Phoenix`, plus a Start Menu shortcut | `~/.local/share/discord-phoenix`, plus a `.desktop` entry |
+| Host patched | Mach-O (arm64, x86_64) | PE (x64, ARM64) | ELF (x64, ARM64) |
 
 ## How it works
 
@@ -36,15 +36,15 @@ xattr -cr /Applications/Fenice.app
 
 ## Build
 
-Requires a recent stable Rust (edition 2024). On macOS you also need Xcode for gpui's Metal shaders; on Windows, the MSVC build tools.
+Requires a recent stable Rust (edition 2024). On macOS you also need Xcode for gpui's Metal shaders; on Windows, the MSVC build tools; on Linux, X11/Wayland, Vulkan, `xkbcommon`, and `fontconfig` development headers.
 
 ```sh
 cargo run                       # run from source
 scripts/bundle-macos.sh         # macOS: target/release/Fenice.app (ad-hoc signed)
-cargo build --release           # Windows: target/release/fenice.exe, icon embedded
+cargo build --release           # Windows / Linux: target/release/fenice(.exe)
 ```
 
-Pushing a version tag (`git tag v1.0.1 && git push origin v1.0.1`) makes GitHub Actions build macOS (Apple Silicon and Intel) and Windows (x64 and ARM64) and attach them to a GitHub release (`.github/workflows/build.yml`). Keep the tag in step with `version` in `Cargo.toml`.
+Pushing a version tag (`git tag v1.0.1 && git push origin v1.0.1`) makes GitHub Actions build macOS (Apple Silicon and Intel), Windows (x64 and ARM64), and Linux (x64 and ARM64) and attach them to a GitHub release (`.github/workflows/build.yml`). Keep the tag in step with `version` in `Cargo.toml`.
 
 To sign a local macOS bundle with your own Developer ID, set `FENICE_SIGN_IDENTITY` (and optionally `FENICE_BUNDLE_ID`) before running `scripts/bundle-macos.sh`.
 
