@@ -1,4 +1,4 @@
-# Fenice
+<h1><img src="assets/icon.png" alt="Fenice" width="36" align="absmiddle" /> Fenice</h1>
 
 A macOS, Windows, and Linux app that installs and updates Discord Phoenix. It's written in Rust with [gpui](https://www.gpui.rs).
 
