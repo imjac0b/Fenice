@@ -37,6 +37,14 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc sign so Gatekeeper on this Mac accepts the bundle; use a Developer ID to distribute.
-codesign --force --sign "${FENICE_SIGN_IDENTITY:--}" --options runtime "$app"
+# Ad-hoc signed by default, which only runs on the Mac that built it. Set FENICE_SIGN_IDENTITY to a
+# "Developer ID Application" identity to sign for distribution and notarization.
+identity="${FENICE_SIGN_IDENTITY:--}"
+if [ "$identity" = - ]; then
+  codesign --force --sign - --options runtime "$app"
+else
+  # Notarization needs the hardened runtime and a secure timestamp.
+  codesign --force --sign "$identity" --options runtime --timestamp "$app"
+fi
+codesign --verify --strict --verbose=1 "$app"
 echo "$app"

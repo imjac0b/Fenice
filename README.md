@@ -31,6 +31,16 @@ cargo build --release           # Windows: target/release/fenice.exe, icon embed
 
 Set `FENICE_SIGN_IDENTITY` to a Developer ID to sign the macOS bundle for distribution. Pushing a version tag (`git tag v1.0.1 && git push origin v1.0.1`) makes GitHub Actions build all four targets and attach them to a GitHub release (`.github/workflows/build.yml`). Keep the tag in step with `version` in `Cargo.toml`.
 
+The release signs the macOS app with a Developer ID and notarizes it when these repository secrets are set; without them it is only ad-hoc signed and Gatekeeper blocks it after download:
+
+| Secret | Value |
+|---|---|
+| `MACOS_CERTIFICATE` | Your "Developer ID Application" certificate and key exported as `.p12`, base64-encoded (`base64 -i cert.p12 \| pbcopy`) |
+| `MACOS_CERTIFICATE_PASSWORD` | The password you set when exporting the `.p12` |
+| `APPLE_API_KEY` | The contents of an App Store Connect API key file (`AuthKey_XXXXXX.p8`) |
+| `APPLE_API_KEY_ID` | That key's ID |
+| `APPLE_API_ISSUER_ID` | The issuer ID shown above the keys list in App Store Connect |
+
 The icons come from `assets/icon.svg`. After changing it, run `cargo run --example make_icons` on a Mac to regenerate `Fenice.icns`, `Fenice.ico` and `icon.png`.
 
 Two online tests are skipped by default. They download real Phoenix builds:
