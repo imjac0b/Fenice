@@ -19,6 +19,21 @@ Fenice downloads the latest Phoenix desktop build from Discord's own update serv
 
 The patch and the signing step are ports of [Vendicated/DiscordPhoenixPatcher](https://github.com/Vendicated/DiscordPhoenixPatcher) and its [PR #5](https://github.com/Vendicated/DiscordPhoenixPatcher/pull/5).
 
+## Running on macOS
+
+Release builds on GitHub are ad-hoc signed (not notarized with an Apple Developer ID), so macOS Gatekeeper will warn that `Fenice.app` is damaged or from an unidentified developer after download.
+
+To open it:
+
+1. Unzip `Fenice-*.zip` and move `Fenice.app` into `/Applications`.
+2. Clear the quarantine attribute in Terminal:
+
+```sh
+xattr -cr /Applications/Fenice.app
+```
+
+3. Open `Fenice.app` normally.
+
 ## Build
 
 Requires a recent stable Rust (edition 2024). On macOS you also need Xcode for gpui's Metal shaders; on Windows, the MSVC build tools.
@@ -29,7 +44,7 @@ scripts/bundle-macos.sh         # macOS: target/release/Fenice.app (ad-hoc signe
 cargo build --release           # Windows: target/release/fenice.exe, icon embedded
 ```
 
-Pushing a version tag (`git tag v1.0.1 && git push origin v1.0.1`) makes GitHub Actions build the macOS (Apple Silicon, ad-hoc signed) and Windows (x64) targets and attach them to a GitHub release (`.github/workflows/build.yml`). Keep the tag in step with `version` in `Cargo.toml`.
+Pushing a version tag (`git tag v1.0.1 && git push origin v1.0.1`) makes GitHub Actions build macOS (Apple Silicon and Intel) and Windows (x64 and ARM64) and attach them to a GitHub release (`.github/workflows/build.yml`). Keep the tag in step with `version` in `Cargo.toml`.
 
 To sign a local macOS bundle with your own Developer ID, set `FENICE_SIGN_IDENTITY` (and optionally `FENICE_BUNDLE_ID`) before running `scripts/bundle-macos.sh`.
 

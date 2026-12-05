@@ -14,8 +14,16 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            run_tests: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            run_tests: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            run_tests: true
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            run_tests: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +33,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo test --release --target ${{ matrix.target }}
+      - if: matrix.run_tests
+        run: cargo test --release --target ${{ matrix.target }}
       - name: Bundle (macOS)
         if: runner.os == 'macOS'
         run: |
