@@ -56,5 +56,10 @@ fn main() {
     // The window's header image. gpui 0.2 swaps red and blue when it rasterises an SVG, so the
     // app shows a PNG instead.
     fs::write(root.join("icon.png"), render(&tree, 384)).unwrap();
-    println!("Wrote Fenice.icns, Fenice.ico and icon.png");
+
+    // Monochrome glyph for the macOS menu bar (template image) and Windows/Linux system tray.
+    let tray_svg = fs::read(root.join("tray-icon.svg")).unwrap();
+    let tray_tree = resvg::usvg::Tree::from_data(&tray_svg, &Default::default()).unwrap();
+    fs::write(root.join("tray-icon.png"), render(&tray_tree, 44)).unwrap();
+    println!("Wrote Fenice.icns, Fenice.ico, icon.png and tray-icon.png");
 }

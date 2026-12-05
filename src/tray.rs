@@ -37,11 +37,13 @@ impl Tray {
         menu.append(&quit)?;
 
         let icon = load_icon()?;
-        let tray = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Fenice")
-            .with_icon(icon)
-            .build()?;
+            .with_icon(icon);
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_as_template(true);
+        let tray = builder.build()?;
 
         Ok(Self {
             _tray: tray,
@@ -82,9 +84,8 @@ impl Tray {
 }
 
 fn load_icon() -> anyhow::Result<Icon> {
-    let decoded = image::load_from_memory(include_bytes!("../assets/icon.png"))?;
-    let resized = decoded.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
-    let rgba = resized.into_rgba8();
+    let decoded = image::load_from_memory(include_bytes!("../assets/tray-icon.png"))?;
+    let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(Icon::from_rgba(rgba.into_raw(), width, height)?)
 }
