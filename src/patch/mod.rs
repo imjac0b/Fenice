@@ -1,0 +1,246 @@
+//! Port of DiscordPhoenixPatcher's `patchPhoenixHost` (src/lib/apk/native.ts, macho.ts and pe.ts).
+//!
+//! The Phoenix host gates access behind the `2026-11-phoenix-app-access` experiment. The patch finds
+//! the one function that references the experiment's table entry and makes it return `Some(true)`.
+
+mod macho;
+mod pe;
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use anyhow::{Result, anyhow, bail};
+
+use crate::platform::Arch;
+
+pub const EXPERIMENT: &str = "2026-11-phoenix-app-access";
+
+impl Arch {
+    fn macho_machine(self) -> u32 {
+        match self {
+            Arch::Arm64 => 0x0100_000C,
+            Arch::X64 => 0x0100_0007,
+        }
+    }
+
+    fn pe_machine(self) -> u16 {
+        match self {
+            Arch::Arm64 => 0xAA64,
+            Arch::X64 => 0x8664,
+        }
+    }
+
+    /// `mov w0, #1; ret` on arm64, `mov al, 1; ret` on x86_64.
+    fn return_true(self) -> &'static [u8] {
+        match self {
+            Arch::Arm64 => &[0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6],
+            Arch::X64 => &[0xB0, 0x01, 0xC3],
+        }
+    }
+}
+
+/// Virtual addresses of an instruction sequence that loads the experiment's table entry.
+#[derive(Clone, Copy)]
+pub(crate) struct CodeRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A mapped region of the image: its virtual address and where its bytes sit in the file.
+#[derive(Clone)]
+pub(crate) struct Section {
+    pub address: u64,
+    pub range: Range<usize>,
+}
+
+/// Finds the function containing a reference and returns its offset from the start of the code section.
+pub(crate) type FunctionLookup<'a> = Box<dyn Fn(CodeRange, usize) -> Result<usize> + 'a>;
+
+struct Image<'a> {
+    code: Section,
+    rodata: Section,
+    data_segments: Vec<Section>,
+    decode_pointer: Box<dyn Fn(u64) -> Option<u64> + 'a>,
+    find_function: FunctionLookup<'a>,
+}
+
+/// Patches a Mach-O or PE Phoenix host in place and returns the file offset that was overwritten.
+pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<usize> {
+    let (code_start, evaluator) = {
+        let bytes: &[u8] = bytes;
+        let image = if bytes.starts_with(b"MZ") {
+            let pe = std::rc::Rc::new(pe::Pe::parse(bytes)?);
+            if pe.machine != arch.pe_machine() {
+                bail!("Phoenix host PE architecture does not match {}.", arch.name());
+            }
+            let code = pe.section(".text", true)?;
+            Image {
+                rodata: pe.section(".rdata", false)?,
+                data_segments: pe.data_sections(),
+                // PE stores absolute pointers in the image.
+                decode_pointer: Box::new(Some),
+                find_function: pe.clone().function_lookup(code.clone())?,
+                code,
+            }
+        } else if read_u32(bytes, 0) == Some(0xFEED_FACF) {
+            let macho = macho::MachO::parse(bytes)?;
+            if macho.machine != arch.macho_machine() {
+                bail!("Phoenix host Mach-O architecture does not match {}.", arch.name());
+            }
+            let code = macho.section("__TEXT,__text", true)?;
+            let macho = std::rc::Rc::new(macho);
+            let decoder = macho.clone();
+            Image {
+                rodata: macho.section("__TEXT,__const", false)?,
+                data_segments: macho.data_segments.clone(),
+                decode_pointer: Box::new(move |value| decoder.decode_pointer(value)),
+                find_function: macho.function_lookup(code.clone())?,
+                code,
+            }
+        } else {
+            bail!("The Phoenix host is neither a Mach-O nor a PE executable.");
+        };
+
+        let slots = experiment_slots(bytes, &image)?;
+        let references = match arch {
+            Arch::Arm64 => arm64_references(bytes, &image.code, &slots),
+            Arch::X64 => x64_references(bytes, &image.code, &slots),
+        };
+
+        let patch_size = arch.return_true().len();
+        let mut evaluator = None;
+        for reference in references {
+            let offset = (image.find_function)(reference, patch_size)?;
+            if evaluator.is_some_and(|existing| existing != offset) {
+                bail!("Multiple Phoenix host functions reference {EXPERIMENT}.");
+            }
+            evaluator = Some(offset);
+        }
+        let evaluator =
+            evaluator.ok_or_else(|| anyhow!("No Phoenix host function references {EXPERIMENT}."))?;
+        (image.code.range.start, evaluator)
+    };
+
+    // Rust returns Some(true) as 1 in the low byte of the return register.
+    let offset = code_start + evaluator;
+    let return_true = arch.return_true();
+    bytes[offset..offset + return_true.len()].copy_from_slice(return_true);
+    Ok(offset)
+}
+
+fn experiment_slots(bytes: &[u8], image: &Image) -> Result<HashSet<u64>> {
+    let name = EXPERIMENT.as_bytes();
+    let rodata = &bytes[image.rodata.range.clone()];
+    let strings: HashSet<u64> = rodata
+        .windows(name.len())
+        .enumerate()
+        .filter(|(_, window)| *window == name)
+        .map(|(index, _)| image.rodata.address + index as u64)
+        .collect();
+    if strings.is_empty() {
+        bail!("Missing Phoenix host experiment {EXPERIMENT}.");
+    }
+
+    // Rust &str values are stored as (pointer, length) pairs.
+    let mut slots = HashSet::new();
+    for segment in &image.data_segments {
+        let data = &bytes[segment.range.clone()];
+        let mut offset = ((8 - segment.address % 8) % 8) as usize;
+        while offset + 16 <= data.len() {
+            if read_u32(data, offset + 8) == Some(name.len() as u32)
+                && read_u32(data, offset + 12) == Some(0)
+                && read_u64(data, offset)
+                    .and_then(|value| (image.decode_pointer)(value))
+                    .is_some_and(|pointer| strings.contains(&pointer))
+            {
+                slots.insert(segment.address + offset as u64);
+            }
+            offset += 8;
+        }
+    }
+    if slots.is_empty() {
+        bail!("Missing Phoenix host table for experiment {EXPERIMENT}.");
+    }
+    Ok(slots)
+}
+
+fn arm64_references(bytes: &[u8], code: &Section, slots: &HashSet<u64>) -> Vec<CodeRange> {
+    let code_bytes = &bytes[code.range.clone()];
+    let length = code_bytes.len();
+    let mut references = Vec::new();
+    let mut offset = 0;
+    while offset + 8 <= length {
+        let instruction = read_u32(code_bytes, offset).unwrap_or(0);
+        if instruction & 0x9F00_0000 == 0x9000_0000 {
+            // ADRP forms the page address. A nearby ADD or LDR supplies the offset.
+            let immediate = ((instruction >> 5) & 0x7FFFF) * 4 + ((instruction >> 29) & 3);
+            let signed = ((immediate << 11) as i32 >> 11) as i64;
+            let pc = code.address + offset as u64;
+            let page = (pc - pc % 4096).wrapping_add_signed(signed * 4096);
+            let register = instruction & 31;
+            let end = (offset + 16).min(length - 4);
+            let mut next = offset + 4;
+            while next <= end {
+                let partner = read_u32(code_bytes, next).unwrap_or(0);
+                if (partner >> 5) & 31 == register {
+                    let displacement = ((partner >> 10) & 0xFFF) as u64;
+                    let opcode = partner & 0xFFC0_0000;
+                    if (opcode == 0x9100_0000 && slots.contains(&(page + displacement)))
+                        || (opcode == 0xF940_0000 && slots.contains(&(page + displacement * 8)))
+                    {
+                        references.push(CodeRange {
+                            start: pc,
+                            end: code.address + next as u64 + 4,
+                        });
+                        break;
+                    }
+                }
+                next += 4;
+            }
+        }
+        offset += 4;
+    }
+    references
+}
+
+fn x64_references(bytes: &[u8], code: &Section, slots: &HashSet<u64>) -> Vec<CodeRange> {
+    let code_bytes = &bytes[code.range.clone()];
+    let length = code_bytes.len();
+    let mut references = Vec::new();
+    for opcode in [0x8B_u8, 0x8D] {
+        let mut index = 1;
+        while index + 6 <= length {
+            let prefix = code_bytes[index - 1];
+            if code_bytes[index] == opcode
+                && (prefix == 0x48 || prefix == 0x4C)
+                && code_bytes[index + 1] & 0xC7 == 5
+            {
+                // RIP-relative MOV or LEA addresses are based on the next instruction.
+                let pc = code.address + index as u64 - 1;
+                let displacement = read_u32(code_bytes, index + 2).unwrap_or(0) as i32 as i64;
+                if slots.contains(&(pc + 7).wrapping_add_signed(displacement)) {
+                    references.push(CodeRange { start: pc, end: pc + 7 });
+                }
+            }
+            index += 1;
+        }
+    }
+    references
+}
+
+pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?))
+}
+
+pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?))
+}
+
+pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?))
+}
+
+/// Reads a field and turns a truncated file into an error.
+pub(crate) fn field<T>(value: Option<T>, what: &str) -> Result<T> {
+    value.ok_or_else(|| anyhow!("Truncated {what}."))
+}
