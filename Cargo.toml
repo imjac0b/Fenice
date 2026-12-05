@@ -29,6 +29,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# `gpui 0.2.2` -> `zed-async-tar` pulls in `xattr 0.2.3`, which references `libc::ENOATTR` removed in libc 0.2.190.
+libc = "<=0.2.189"
 
 [profile.release]
 lto = "thin"
