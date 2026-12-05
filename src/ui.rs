@@ -13,6 +13,8 @@ use gpui::{
 use crate::installer::{self, Cancel, Cancelled};
 use crate::manifest::{self, Release};
 use crate::platform::{self, Arch};
+use crate::self_update::{self, AppRelease};
+use crate::FeniceUpdate;
 
 actions!(fenice, [CheckForUpdates, Install, Quit]);
 
@@ -58,6 +60,7 @@ pub struct Fenice {
     installed: Option<Installed>,
     phase: Phase,
     cancel: Option<Cancel>,
+    updating_self: bool,
     focus: FocusHandle,
     icon: Arc<Image>,
     _task: Option<Task<()>>,
@@ -74,6 +77,7 @@ impl Fenice {
             installed: None,
             phase: Phase::Idle,
             cancel: None,
+            updating_self: false,
             focus,
             icon: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -246,6 +250,30 @@ impl Fenice {
             self.phase = Phase::Failed(format!("Could not show Phoenix: {error}").into());
             cx.notify();
         }
+    }
+
+    fn update_fenice(&mut self, release: AppRelease, cx: &mut Context<Self>) {
+        if self.updating_self {
+            return;
+        }
+        self.updating_self = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { self_update::apply(&release) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.updating_self = false;
+                match result {
+                    Ok(true) => cx.quit(),
+                    Ok(false) => cx.notify(),
+                    Err(error) => {
+                        this.phase = Phase::Failed(format!("Could not update Fenice: {error:#}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     // MARK: Text
@@ -587,6 +615,40 @@ impl Fenice {
             .child(row("Architecture", self.arch.label().into()))
     }
 
+    fn render_self_update(&self, theme: Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let release = cx.try_global::<FeniceUpdate>()?.0.clone()?;
+        let label = if self.updating_self {
+            "Updating…".to_owned()
+        } else {
+            format!("Fenice {} is available", release.version)
+        };
+        let enabled = !self.updating_self;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(theme.card)
+                .border_1()
+                .border_color(theme.border)
+                .child(div().text_xs().text_color(theme.text).child(label))
+                .child(button(
+                    "update-fenice",
+                    "Update Fenice",
+                    ButtonStyle::Plain,
+                    enabled,
+                    theme,
+                    cx.listener(move |this, _, _, cx| this.update_fenice(release.clone(), cx)),
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn render_actions(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
 
@@ -642,6 +704,7 @@ impl Render for Fenice {
             .child(self.render_status_card(theme, cx))
             .child(self.render_versions(theme))
             .child(div().flex_1())
+            .children(self.render_self_update(theme, cx))
             .child(self.render_actions(theme, cx))
     }
 }

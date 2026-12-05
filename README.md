@@ -16,6 +16,7 @@ Fenice downloads the latest Phoenix desktop build from Discord's own update serv
 3. Patches the host executable so the function that checks the `2026-11-phoenix-app-access` experiment returns true.
 4. macOS only: ad-hoc re-signs the outer `.app`, keeping only the entitlements that work without Discord's team ID and adding `disable-library-validation`. Without this, macOS kills the app with "Invalid Page" as soon as the patched code loads.
 5. Quits a running copy and replaces it.
+6. Runs in the menu bar / system tray when you close the window, checks for Discord Phoenix and Fenice updates every 30 minutes, sends a native notification when a new version is found, and can self-update Fenice from GitHub Releases.
 
 The patch and the signing step are ports of [Vendicated/DiscordPhoenixPatcher](https://github.com/Vendicated/DiscordPhoenixPatcher) and its [PR #5](https://github.com/Vendicated/DiscordPhoenixPatcher/pull/5).
 
