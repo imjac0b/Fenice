@@ -126,9 +126,13 @@ impl Fenice {
         }
         self.phase = Phase::Checking;
         let arch = self.arch;
-        let lookup = cx.background_executor().spawn(async move { manifest::latest(arch) });
+        let lookup = cx.background_executor().spawn(async move {
+            let phoenix = manifest::latest(arch);
+            let fenice = self_update::check().ok().flatten();
+            (phoenix, fenice)
+        });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let result = lookup.await;
+            let (result, fenice) = lookup.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(release) => {
@@ -137,6 +141,7 @@ impl Fenice {
                     }
                     Err(error) => this.phase = Phase::Failed(error.to_string().into()),
                 }
+                cx.set_global(FeniceUpdate(fenice));
                 this.refresh_installed();
                 cx.notify();
             });
@@ -458,7 +463,19 @@ impl Fenice {
                     .gap(px(2.))
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("Fenice"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("Fenice"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.secondary)
+                                    .child(format!("v{}", self_update::CURRENT_VERSION)),
+                            ),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -675,6 +692,15 @@ impl Fenice {
                     cx.listener(|this, _, _, cx| this.reveal(cx)),
                 ))
             })
+            .child(div().flex_1())
+            .child(button(
+                "check",
+                "Check for Updates",
+                ButtonStyle::Plain,
+                !busy,
+                theme,
+                cx.listener(|this, _, _, cx| this.check_for_updates(cx)),
+            ))
     }
 }
 
