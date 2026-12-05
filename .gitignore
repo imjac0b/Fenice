@@ -1,3 +1,4 @@
+/target/
 *.xcodeproj
 build/
 DerivedData/

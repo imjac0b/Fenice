@@ -1,0 +1,516 @@
+//! Fenice's single window.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt as _;
+use gpui::{
+    Animation, AnimationExt as _, App, ClickEvent, Context, FocusHandle, Hsla, Image, ImageFormat, SharedString, Task,
+    Window, WindowAppearance, actions, div, img, prelude::*, px, relative, rgb,
+};
+
+use crate::installer::{self, Cancel, Cancelled};
+use crate::manifest::{self, Release};
+use crate::platform::{self, Arch};
+
+actions!(fenice, [CheckForUpdates, Install, Quit]);
+
+const REVEAL_LABEL: &str = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Explorer" };
+
+struct Installed {
+    path: PathBuf,
+    /// The Phoenix host version Fenice installed, if Fenice installed it.
+    version: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Idle,
+    Checking,
+    Working { status: SharedString, fraction: Option<f32> },
+    Finished(SharedString),
+    Failed(SharedString),
+}
+
+enum Message {
+    Progress(String, Option<f32>),
+    Done(anyhow::Result<(Release, Vec<PathBuf>)>),
+}
+
+pub struct Fenice {
+    arch: Arch,
+    latest: Option<Release>,
+    installed: Option<Installed>,
+    phase: Phase,
+    cancel: Option<Cancel>,
+    focus: FocusHandle,
+    icon: Arc<Image>,
+    _task: Option<Task<()>>,
+}
+
+impl Fenice {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        let mut this = Self {
+            arch: platform::host_arch(),
+            latest: None,
+            installed: None,
+            phase: Phase::Idle,
+            cancel: None,
+            focus,
+            icon: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/icon.png").to_vec(),
+            )),
+            _task: None,
+        };
+        this.refresh_installed();
+        this.check_for_updates(cx);
+        this
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self.phase, Phase::Checking | Phase::Working { .. })
+    }
+
+    fn update_available(&self) -> bool {
+        match (&self.latest, &self.installed) {
+            (Some(latest), Some(installed)) => installed.version.as_ref() != Some(&latest.version),
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    fn refresh_installed(&mut self) {
+        let versions = platform::recorded_versions();
+        self.installed = platform::installed_candidates()
+            .into_iter()
+            .find(|path| platform::is_installed(path))
+            .map(|path| Installed {
+                version: versions.get(&path.display().to_string()).cloned(),
+                path,
+            });
+    }
+
+    // MARK: Actions
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.phase = Phase::Checking;
+        let arch = self.arch;
+        let lookup = cx.background_executor().spawn(async move { manifest::latest(arch) });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(release) => {
+                        this.latest = Some(release);
+                        this.phase = Phase::Idle;
+                    }
+                    Err(error) => this.phase = Phase::Failed(error.to_string().into()),
+                }
+                this.refresh_installed();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn install(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.phase = Phase::Working {
+            status: "Looking up the latest Phoenix build…".into(),
+            fraction: None,
+        };
+        let cancel = Cancel::default();
+        self.cancel = Some(cancel.clone());
+        let arch = self.arch;
+
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            let progress = sender.clone();
+            let last = std::cell::RefCell::new((String::new(), -1.0f32, Instant::now()));
+            let report = move |status: String, fraction: Option<f32>| {
+                // Only pass on visible changes, so the UI isn't flooded during the download.
+                let mut last = last.borrow_mut();
+                let value = fraction.unwrap_or(-1.0);
+                if status != last.0
+                    || (value - last.1).abs() >= 0.005
+                    || last.2.elapsed() >= Duration::from_millis(250)
+                {
+                    let _ = progress.unbounded_send(Message::Progress(status.clone(), fraction));
+                    *last = (status, value, Instant::now());
+                }
+            };
+            let result = manifest::latest(arch).and_then(|release| {
+                cancel.check()?;
+                let paths = installer::install(&release, &cancel, &report)?;
+                Ok((release, paths))
+            });
+            let _ = sender.unbounded_send(Message::Done(result));
+        });
+
+        self._task = Some(cx.spawn(async move |this, cx| {
+            while let Some(message) = receiver.next().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.handle(message);
+                    cx.notify();
+                });
+            }
+        }));
+        cx.notify();
+    }
+
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::Progress(status, fraction) => {
+                if self.is_busy() {
+                    self.phase = Phase::Working {
+                        status: status.into(),
+                        fraction,
+                    };
+                }
+            }
+            Message::Done(result) => {
+                self.cancel = None;
+                self.phase = match result {
+                    Ok((release, paths)) => {
+                        let recorded = platform::record_version(&release.version, &paths);
+                        let message = format!("Installed Discord Phoenix {}.", release.version);
+                        self.latest = Some(release);
+                        match recorded {
+                            Ok(()) => Phase::Finished(message.into()),
+                            Err(error) => Phase::Failed(
+                                format!("{message} Fenice couldn't record the version: {error}").into(),
+                            ),
+                        }
+                    }
+                    Err(error) if error.is::<Cancelled>() => Phase::Idle,
+                    Err(error) => Phase::Failed(format!("{error:#}").into()),
+                };
+                self.refresh_installed();
+            }
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+            self.phase = Phase::Working {
+                status: "Cancelling…".into(),
+                fraction: None,
+            };
+            cx.notify();
+        }
+    }
+
+    fn open(&mut self, cx: &mut Context<Self>) {
+        if let Some(installed) = &self.installed
+            && let Err(error) = platform::open(&installed.path)
+        {
+            self.phase = Phase::Failed(format!("Could not open Phoenix: {error}").into());
+            cx.notify();
+        }
+    }
+
+    fn reveal(&mut self, cx: &mut Context<Self>) {
+        if let Some(installed) = &self.installed
+            && let Err(error) = platform::reveal(&installed.path)
+        {
+            self.phase = Phase::Failed(format!("Could not show Phoenix: {error}").into());
+            cx.notify();
+        }
+    }
+
+    // MARK: Text
+
+    fn installed_description(&self) -> String {
+        let Some(installed) = &self.installed else {
+            return "Not installed".into();
+        };
+        if let Some(version) = &installed.version {
+            return version.clone();
+        }
+        match platform::foreign_version(&installed.path) {
+            Some(version) => format!("{version} (not installed by Fenice)"),
+            None => "Unknown version".into(),
+        }
+    }
+
+    fn latest_description(&self) -> String {
+        match (&self.latest, &self.phase) {
+            (Some(latest), _) => latest.version.clone(),
+            (None, Phase::Checking) => "Checking…".into(),
+            _ => "—".into(),
+        }
+    }
+
+    fn primary_title(&self) -> &'static str {
+        match (&self.installed, self.update_available()) {
+            (None, _) => "Install",
+            (Some(_), true) => "Update",
+            (Some(_), false) => "Reinstall",
+        }
+    }
+}
+
+// MARK: - Rendering
+
+#[derive(Clone, Copy)]
+struct Theme {
+    background: Hsla,
+    card: Hsla,
+    text: Hsla,
+    secondary: Hsla,
+    button: Hsla,
+    button_hover: Hsla,
+    border: Hsla,
+    accent: Hsla,
+    accent_hover: Hsla,
+    track: Hsla,
+    success: Hsla,
+    failure: Hsla,
+}
+
+impl Theme {
+    fn for_appearance(appearance: WindowAppearance) -> Self {
+        let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        if dark {
+            Self {
+                background: rgb(0x1E1E1E).into(),
+                card: rgb(0x2A2A2A).into(),
+                text: rgb(0xF2F2F2).into(),
+                secondary: rgb(0x9A9A9A).into(),
+                button: rgb(0x3A3A3A).into(),
+                button_hover: rgb(0x474747).into(),
+                border: rgb(0x444444).into(),
+                accent: rgb(0xF0562C).into(),
+                accent_hover: rgb(0xFF6A3D).into(),
+                track: rgb(0x3A3A3A).into(),
+                success: rgb(0x4CD964).into(),
+                failure: rgb(0xFF6B6B).into(),
+            }
+        } else {
+            Self {
+                background: rgb(0xF6F6F6).into(),
+                card: rgb(0xEAEAEA).into(),
+                text: rgb(0x1D1D1F).into(),
+                secondary: rgb(0x6E6E73).into(),
+                button: rgb(0xFFFFFF).into(),
+                button_hover: rgb(0xF0F0F0).into(),
+                border: rgb(0xD2D2D7).into(),
+                accent: rgb(0xE8481F).into(),
+                accent_hover: rgb(0xF25A2F).into(),
+                track: rgb(0xDCDCDC).into(),
+                success: rgb(0x248A3D).into(),
+                failure: rgb(0xD70015).into(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ButtonStyle {
+    Plain,
+    Prominent,
+}
+
+fn button(
+    id: &'static str,
+    label: &'static str,
+    style: ButtonStyle,
+    enabled: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (background, hover, text) = match style {
+        ButtonStyle::Plain => (theme.button, theme.button_hover, theme.text),
+        ButtonStyle::Prominent => (theme.accent, theme.accent_hover, gpui::white()),
+    };
+    let base = div()
+        .id(id)
+        .px_4()
+        .py(px(7.))
+        .rounded_md()
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .bg(background)
+        .text_color(text)
+        .when(style == ButtonStyle::Plain, |this| this.border_1().border_color(theme.border))
+        .child(label);
+    if enabled {
+        base.cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .on_click(on_click)
+    } else {
+        base.opacity(0.45)
+    }
+}
+
+impl Fenice {
+    fn render_header(&self, theme: Theme) -> impl IntoElement {
+        // The full app icon, with the same squircle, gradient and glyph placement as the Dock icon.
+        let icon = img(self.icon.clone()).size(px(108.));
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(icon)
+            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("Fenice"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.secondary)
+                    .child("Installs and updates Discord Phoenix on this computer."),
+            )
+    }
+
+    fn render_versions(&self, theme: Theme) -> impl IntoElement {
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap_4()
+                .child(div().w(px(96.)).text_color(theme.secondary).child(label))
+                .child(div().child(value))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .w_full()
+            .p(px(14.))
+            .rounded_lg()
+            .bg(theme.card)
+            .text_sm()
+            .child(row("Installed", self.installed_description()))
+            .child(row("Latest", self.latest_description()))
+            .child(row("Architecture", self.arch.label().into()))
+    }
+
+    fn render_status(&self, theme: Theme) -> Option<gpui::AnyElement> {
+        let status_line = |text: SharedString, color: Hsla, symbol: &'static str| {
+            div()
+                .flex()
+                .gap_2()
+                .w_full()
+                .text_sm()
+                .text_color(color)
+                .child(div().flex_none().child(symbol))
+                .child(div().flex_1().child(text))
+                .into_any_element()
+        };
+        match &self.phase {
+            Phase::Working { status, fraction } => {
+                let track = div().relative().w_full().h(px(6.)).rounded_full().bg(theme.track).overflow_hidden();
+                let bar = match fraction {
+                    Some(fraction) => track
+                        .child(
+                            div()
+                                .absolute()
+                                .h_full()
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .w(relative(fraction.clamp(0., 1.))),
+                        )
+                        .into_any_element(),
+                    None => track
+                        .child(
+                            div()
+                                .absolute()
+                                .h_full()
+                                .w(relative(0.3))
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .with_animation(
+                                    "indeterminate",
+                                    Animation::new(Duration::from_millis(1400)).repeat(),
+                                    |bar, delta| bar.left(relative(delta * 1.3 - 0.3)),
+                                ),
+                        )
+                        .into_any_element(),
+                };
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .w_full()
+                        .child(bar)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.secondary)
+                                .truncate()
+                                .child(status.clone()),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Phase::Finished(message) => Some(status_line(message.clone(), theme.success, "✓")),
+            Phase::Failed(message) => Some(status_line(message.clone(), theme.failure, "⚠")),
+            Phase::Idle | Phase::Checking => None,
+        }
+    }
+
+    fn render_actions(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.is_busy();
+        let working = matches!(self.phase, Phase::Working { .. });
+        let primary = if working {
+            button("cancel", "Cancel", ButtonStyle::Plain, self.cancel.is_some(), theme,
+                cx.listener(|this, _, _, cx| this.cancel(cx)))
+            .into_any_element()
+        } else {
+            button("install", self.primary_title(), ButtonStyle::Prominent, !busy, theme,
+                cx.listener(|this, _, _, cx| this.install(cx)))
+            .into_any_element()
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .when(self.installed.is_some(), |this| {
+                this.child(button("open", "Open", ButtonStyle::Plain, !busy, theme,
+                    cx.listener(|this, _, _, cx| this.open(cx))))
+                    .child(button("reveal", REVEAL_LABEL, ButtonStyle::Plain, true, theme,
+                        cx.listener(|this, _, _, cx| this.reveal(cx))))
+            })
+            .child(div().flex_1())
+            .child(primary)
+    }
+}
+
+impl Render for Fenice {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        div()
+            .track_focus(&self.focus)
+            .key_context("Fenice")
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
+            .on_action(cx.listener(|this, _: &Install, _, cx| this.install(cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_5()
+            .p(px(28.))
+            .bg(theme.background)
+            .text_color(theme.text)
+            .font_family(if cfg!(target_os = "macos") { ".SystemUIFont" } else { "Segoe UI" })
+            .child(self.render_header(theme))
+            .child(self.render_versions(theme))
+            .children(self.render_status(theme))
+            .child(div().flex_1())
+            .child(self.render_actions(theme, cx))
+    }
+}
