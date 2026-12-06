@@ -81,6 +81,17 @@ pub type RawButton = Scratch<0x800>;
 #[repr(C, align(8))]
 pub struct RawAnyElement([u8; 64]);
 
+/// Dynamically resolved `gpui::StyleRefinement` field offsets (zero hardcoded hex offsets).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StyleOffsets {
+    pub gap: Option<usize>,
+    pub pad_top: Option<usize>,
+    pub pad_bottom: Option<usize>,
+    pub border_bottom: Option<usize>,
+    pub height: Option<usize>,
+    pub border_color_tag: Option<usize>,
+}
+
 /// Resolved Discord GPUI / Mana builder addresses and callback field offsets.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuiBuilders {
@@ -89,6 +100,7 @@ pub struct GpuiBuilders {
     pub div_flex: usize,
     pub div_flex_col: usize,
     pub div_style_mut: usize,
+    pub style: StyleOffsets,
     pub div_child_div: usize,
     pub div_into_any: usize,
     pub switch_new: usize,
@@ -272,8 +284,13 @@ pub fn locate(image: &LiveImage) -> Result<&'static GpuiBuilders, String> {
     let div_child_div = find_div_child_div(image, action_row, div_new)
         .ok_or("div_child_div not found inside action_row")?;
 
-    // `div_style_mut` is the first `BL` inside any of `action_row`'s styled Div helpers (e.g. `py`/`gap`).
+    // `div_style_mut` and `StyleRefinement` field offsets resolved from `action_row`'s styled Div helpers.
     let div_style_mut = find_div_style_mut(image, action_row, div_new, div_flex);
+    let style = if div_style_mut != 0 {
+        resolve_style_offsets(image, action_row, div_style_mut)
+    } else {
+        StyleOffsets::default()
+    };
 
     let resolved = GpuiBuilders {
         caller_loc,
@@ -281,6 +298,7 @@ pub fn locate(image: &LiveImage) -> Result<&'static GpuiBuilders, String> {
         div_flex,
         div_flex_col,
         div_style_mut,
+        style,
         div_child_div,
         div_into_any,
         switch_new,
@@ -296,11 +314,13 @@ pub fn locate(image: &LiveImage) -> Result<&'static GpuiBuilders, String> {
         "fenice",
         LogLevel::Info,
         format!(
-            "Resolved native GPUI builders (div_new={:#x}, switch_off={:#x}, button_off={:#x}, action_row={:#x})",
+            "Resolved native GPUI builders (div_new={:#x}, switch_off={:#x}, button_off={:#x}, variant_off={:#x}, action_row={:#x}, style={:?})",
             resolved.div_new,
             resolved.switch_on_change_off,
             resolved.button_on_click_off,
-            resolved.action_row
+            resolved.button_variant_off,
+            resolved.action_row,
+            resolved.style
         ),
     );
     let _ = BUILDERS.set(resolved);
@@ -353,6 +373,133 @@ fn calls_div_new_and_flex(image: &LiveImage, func: usize, div_new: usize, div_fl
         }
     }
     saw_new && saw_flex
+}
+
+/// Dynamically resolves `StyleRefinement` offsets (`gap`, `padding`, `border_widths.bottom`,
+/// `size.height`, `border_color`) from `action_row`'s styled Div helpers and their `gpui::Styled`
+/// neighbors around `div_py`.
+fn resolve_style_offsets(image: &LiveImage, action_row: usize, div_style_mut: usize) -> StyleOffsets {
+    let mut out = StyleOffsets::default();
+    let mut py_helper = 0usize;
+
+    // 1. Extract `gap` (`stp x8, x8, [x0, #off]`) and `pad_top`/`pad_bottom` (`str x8, [x0, #t]; str x8, [x0, #b]`)
+    // directly from the styled Div helpers called by `action_row`.
+    for step in 0..40 {
+        let pc = action_row + step * 4;
+        let Some(target) = decode_bl(pc, image.read_u32(pc)) else {
+            continue;
+        };
+        let func = image.follow_stub(target);
+        for i in 0..12 {
+            let ipc = func + i * 4;
+            let Some(sub) = decode_bl(ipc, image.read_u32(ipc)) else {
+                continue;
+            };
+            if image.follow_stub(sub) != div_style_mut {
+                continue;
+            }
+            let w1 = image.read_u32(ipc + 4);
+            let w2 = image.read_u32(ipc + 8);
+            let w3 = image.read_u32(ipc + 12);
+            let w4 = image.read_u32(ipc + 16);
+            // `fmov w8, s8` (0x1e260108) + `lsl x8, x8, #32` (0xd3607d08)
+            if w1 == 0x1E26_0108 && w2 == 0xD360_7D08 {
+                // `stp x8, x8, [x0, #imm*8]`: `(w3 & 0xFFC0_7FFF) == 0xA900_2008`
+                if (w3 & 0xFFC0_7FFF) == 0xA900_2008 {
+                    let imm7 = ((w3 >> 15) & 0x7F) as i32;
+                    let signed = (imm7 << 25) >> 25;
+                    if signed > 0 {
+                        out.gap = Some((signed as usize) * 8);
+                    }
+                }
+                // `str x8, [x0, #a*8]; str x8, [x0, #b*8]`: `(w & 0xFFC0_03FF) == 0xF900_0008`
+                if (w3 & 0xFFC0_03FF) == 0xF900_0008 && (w4 & 0xFFC0_03FF) == 0xF900_0008 {
+                    let a = (((w3 >> 10) & 0xFFF) as usize) * 8;
+                    let b = (((w4 >> 10) & 0xFFF) as usize) * 8;
+                    if b == a + 0x10 {
+                        out.pad_top = Some(a);
+                        out.pad_bottom = Some(b);
+                        py_helper = func;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    if py_helper == 0 {
+        return out;
+    }
+
+    // 2. Scan the surrounding `gpui::Styled` block around `py_helper` (`±0x1000` bytes) for
+    // `border_color`, `border_widths`, and `size.height`.
+    let scan_start = py_helper.saturating_sub(0x1000).max(image.text_addr);
+    let scan_end = (py_helper + 0x1000).min(image.text_addr + image.text_len - 24);
+    let mut border_edge_offs: Vec<usize> = Vec::new();
+    let mut single_len_offs: Vec<usize> = Vec::new();
+
+    let mut pc = scan_start;
+    while pc < scan_end {
+        if let Some(sub) = decode_bl(pc, image.read_u32(pc))
+            && image.follow_stub(sub) == div_style_mut
+        {
+            let w1 = image.read_u32(pc + 4);
+            let w2 = image.read_u32(pc + 8);
+            let w3 = image.read_u32(pc + 12);
+            let w4 = image.read_u32(pc + 16);
+
+            // `border_color`: `mov w8, #1` (0x52800028), `str w8, [x0, #tag]` (0xB9000008 mask 0xFFC003FF),
+            // `ldr q0, ...`, `stur q0, [x0, #tag+4]`
+            if w1 == 0x5280_0028 && (w2 & 0xFFC0_03FF) == 0xB900_0008 && (w4 & 0xFFE0_0C1F) == 0x3C80_0000
+            {
+                let tag_off = (((w2 >> 10) & 0xFFF) as usize) * 4;
+                let q_off = ((w4 >> 12) & 0x1FF) as usize;
+                if q_off == tag_off + 4 {
+                    out.border_color_tag = Some(tag_off);
+                }
+            }
+
+            // `border_widths` edge: `str wzr, [x0, #off*4]; str s8, [x0, #(off+1)*4]`
+            if (w1 & 0xFFC0_03FF) == 0xB900_001F && (w2 & 0xFFC0_03FF) == 0xBD00_0008 {
+                let off0 = (((w1 >> 10) & 0xFFF) as usize) * 4;
+                let off1 = (((w2 >> 10) & 0xFFF) as usize) * 4;
+                if off1 == off0 + 4 {
+                    border_edge_offs.push(off0);
+                }
+            }
+
+            // Single pixel length setter (`fmov w8, s8; lsl x8, x8, #32; str x8, [x0, #off]`)
+            if w1 == 0x1E26_0108 && w2 == 0xD360_7D08 && (w3 & 0xFFC0_03FF) == 0xF900_0008 {
+                let off = (((w3 >> 10) & 0xFFF) as usize) * 8;
+                single_len_offs.push(off);
+            }
+        }
+        pc += 4;
+    }
+
+    // `border_widths` has 4 consecutive 8-byte edges `[top, right, bottom, left]`.
+    border_edge_offs.sort_unstable();
+    border_edge_offs.dedup();
+    for win in border_edge_offs.windows(4) {
+        if win[1] == win[0] + 8 && win[2] == win[0] + 16 && win[3] == win[0] + 24 {
+            out.border_bottom = Some(win[2]);
+            break;
+        }
+    }
+
+    // `size` has `(width, height)` separated by 16 bytes (`0x1f8`, `0x208`), strictly after `gap`.
+    if let Some(gap_off) = out.gap {
+        single_len_offs.sort_unstable();
+        single_len_offs.dedup();
+        for &h in &single_len_offs {
+            if h > gap_off + 0x20 && single_len_offs.contains(&(h - 0x10)) {
+                out.height = Some(h);
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 /// Finds `div_style_mut` by checking the first `BL` inside the styled Div helpers called by `action_row`.
@@ -691,9 +838,13 @@ pub fn render_fenice_page(sret: *mut RawAnyElement) -> bool {
         );
         root = append_child(b, root, auto_row);
 
-        // 4. Discovered Plugins (separated by crisp 1px native hairlines)
+        // 4. Discovered Plugins (separated by crisp 1px native hairlines when style offsets resolved)
+        let can_divide = b.div_style_mut != 0
+            && b.style.border_bottom.is_some()
+            && b.style.height.is_some()
+            && b.style.border_color_tag.is_some();
         for plugin in &snapshots {
-            if b.div_style_mut != 0 {
+            if can_divide {
                 let sep = make_divider(b);
                 root = append_child(b, root, sep);
             }
@@ -819,14 +970,16 @@ unsafe fn make_flex_col(b: &GpuiBuilders) -> RawDiv {
         sret1(b.div_new, d0.as_mut_ptr(), b.caller_loc);
         sret1(b.div_flex, d1.as_mut_ptr(), d0.as_mut_ptr() as usize);
         sret1(b.div_flex_col, d2.as_mut_ptr(), d1.as_mut_ptr() as usize);
-        if b.div_style_mut != 0 {
+        if b.div_style_mut != 0
+            && let Some(gap_off) = b.style.gap
+        {
             let style_fn: unsafe extern "C" fn(*mut u8) -> *mut u8 =
                 std::mem::transmute(b.div_style_mut);
             let style = style_fn(d2.as_mut_ptr());
             if !style.is_null() {
                 let gap = u64::from(6.0f32.to_bits()) << 32;
-                style.add(0x1b8).cast::<u64>().write_unaligned(gap);
-                style.add(0x1c0).cast::<u64>().write_unaligned(gap);
+                style.add(gap_off).cast::<u64>().write_unaligned(gap);
+                style.add(gap_off + 8).cast::<u64>().write_unaligned(gap);
             }
         }
     }
@@ -843,17 +996,23 @@ unsafe fn make_divider(b: &GpuiBuilders) -> RawDiv {
         if !style.is_null() {
             let one_px = u64::from(1.0f32.to_bits()) << 32;
             let pad = u64::from(4.0f32.to_bits()) << 32;
-            // border_widths.bottom = 1px, size.height = 1px, vertical padding = 4px
-            style.add(0x140).cast::<u64>().write_unaligned(one_px);
-            style.add(0x208).cast::<u64>().write_unaligned(one_px);
-            style.add(0x198).cast::<u64>().write_unaligned(pad);
-            style.add(0x1a8).cast::<u64>().write_unaligned(pad);
-            // border_color = Some(Hsla { h: 0.62, s: 0.05, l: 0.55, a: 0.22 })
-            style.add(0x88).cast::<u32>().write_unaligned(1);
-            style
-                .add(0x8c)
-                .cast::<[f32; 4]>()
-                .write_unaligned([0.62, 0.05, 0.55, 0.22]);
+            if let Some(bb) = b.style.border_bottom {
+                style.add(bb).cast::<u64>().write_unaligned(one_px);
+            }
+            if let Some(h) = b.style.height {
+                style.add(h).cast::<u64>().write_unaligned(one_px);
+            }
+            if let (Some(pt), Some(pb)) = (b.style.pad_top, b.style.pad_bottom) {
+                style.add(pt).cast::<u64>().write_unaligned(pad);
+                style.add(pb).cast::<u64>().write_unaligned(pad);
+            }
+            if let Some(bc) = b.style.border_color_tag {
+                style.add(bc).cast::<u32>().write_unaligned(1);
+                style
+                    .add(bc + 4)
+                    .cast::<[f32; 4]>()
+                    .write_unaligned([0.62, 0.05, 0.55, 0.22]);
+            }
         }
     }
     d
