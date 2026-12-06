@@ -42,6 +42,12 @@ pub fn resign(app: &Path) -> Result<()> {
     result.map(drop)
 }
 
+/// Ad-hoc signs a standalone `.dylib` so Hardened Runtime can load it cleanly.
+pub fn sign_dylib(dylib: &Path) -> Result<()> {
+    let path = dylib.to_string_lossy();
+    run(&["--force", "--sign", "-", &path]).map(drop)
+}
+
 /// Keeps boolean, non-team-bound entitlements and adds library validation opt-out.
 fn safe_entitlements(app: &Path) -> Result<plist::Dictionary> {
     let mut result = plist::Dictionary::new();
@@ -65,9 +71,18 @@ fn safe_entitlements(app: &Path) -> Result<plist::Dictionary> {
         Err(error) if error.to_string().contains("not signed at all") => {}
         Err(error) => return Err(error),
     }
-    // Ad-hoc signing clears Discord's Team ID, so Hardened Runtime needs this to load bundled dylibs.
+    // Ad-hoc signing clears Discord's Team ID, so Hardened Runtime needs library validation opt-out,
+    // plus unsigned executable memory for Fenice's in-process native GPUI Settings hooks.
     result.insert(
         "com.apple.security.cs.disable-library-validation".into(),
+        plist::Value::Boolean(true),
+    );
+    result.insert(
+        "com.apple.security.cs.allow-unsigned-executable-memory".into(),
+        plist::Value::Boolean(true),
+    );
+    result.insert(
+        "com.apple.security.cs.allow-jit".into(),
         plist::Value::Boolean(true),
     );
     Ok(result)

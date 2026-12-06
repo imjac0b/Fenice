@@ -192,3 +192,134 @@ impl<'a> MachO<'a> {
         }))
     }
 }
+
+const LC_LOAD_DYLIB: u32 = 0x0C;
+const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
+
+/// Returns true if the 64-bit Mach-O already contains a load command referencing `dylib_path`.
+pub fn has_dylib(bytes: &[u8], dylib_path: &str) -> bool {
+    if bytes.len() < 32 || read_u32(bytes, 0) != Some(0xFEED_FACF) {
+        return false;
+    }
+    let Some(ncmds) = read_u32(bytes, 16) else {
+        return false;
+    };
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(size)) = (read_u32(bytes, off), read_u32(bytes, off + 4)) else {
+            return false;
+        };
+        let size = size as usize;
+        if size < 8 || off + size > bytes.len() {
+            return false;
+        }
+        if cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB {
+            if let Some(name_off) = read_u32(bytes, off + 8) {
+                let start = off + name_off as usize;
+                let end = off + size;
+                if start < end {
+                    let raw = &bytes[start..end];
+                    let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    if &raw[..nul] == dylib_path.as_bytes() {
+                        return true;
+                    }
+                }
+            }
+        }
+        off += size;
+    }
+    false
+}
+
+/// Injects an `LC_LOAD_WEAK_DYLIB` command for `dylib_path` into a thin 64-bit Mach-O executable.
+/// Returns `Ok(true)` if injected, or `Ok(false)` if already present.
+pub fn inject_dylib(bytes: &mut [u8], dylib_path: &str) -> Result<bool> {
+    if bytes.len() < 32 || read_u32(bytes, 0) != Some(0xFEED_FACF) {
+        bail!("Expected a thin 64-bit Mach-O executable for dylib injection.");
+    }
+    if has_dylib(bytes, dylib_path) {
+        return Ok(false);
+    }
+
+    let ncmds = field(read_u32(bytes, 16), "Mach-O ncmds")?;
+    let sizeofcmds = field(read_u32(bytes, 20), "Mach-O sizeofcmds")? as usize;
+    let header_end = 32usize
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| anyhow!("Mach-O header size overflow."))?;
+
+    // Locate the start of the first section to verify available header padding.
+    let mut first_section = bytes.len();
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let kind = field(read_u32(bytes, off), "Mach-O load command")?;
+        let size = field(read_u32(bytes, off + 4), "Mach-O load command size")? as usize;
+        if size < 8 || off + size > bytes.len() {
+            bail!("Invalid Mach-O load command.");
+        }
+        if kind == 0x19 {
+            // LC_SEGMENT_64
+            let nsects = field(read_u32(bytes, off + 64), "Mach-O nsects")? as usize;
+            for index in 0..nsects {
+                let sect = off + 72 + index * 80;
+                let sect_off = field(read_u32(bytes, sect + 48), "Mach-O section offset")? as usize;
+                if sect_off > 0 && sect_off < first_section {
+                    first_section = sect_off;
+                }
+            }
+        }
+        off += size;
+    }
+
+    let name_bytes = dylib_path.as_bytes();
+    let unpadded = 24 + name_bytes.len() + 1;
+    let cmdsize = (unpadded + 7) & !7;
+    if header_end + cmdsize > first_section {
+        bail!(
+            "Not enough Mach-O header padding to inject dylib ({} needed, {} available).",
+            cmdsize,
+            first_section.saturating_sub(header_end)
+        );
+    }
+
+    // Build `dylib_command`: cmd, cmdsize, name_offset(24), timestamp(2), current_ver, compat_ver.
+    let mut cmd = vec![0u8; cmdsize];
+    cmd[0..4].copy_from_slice(&LC_LOAD_WEAK_DYLIB.to_le_bytes());
+    cmd[4..8].copy_from_slice(&(cmdsize as u32).to_le_bytes());
+    cmd[8..12].copy_from_slice(&24u32.to_le_bytes());
+    cmd[12..16].copy_from_slice(&2u32.to_le_bytes());
+    cmd[16..20].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    cmd[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    cmd[24..24 + name_bytes.len()].copy_from_slice(name_bytes);
+
+    bytes[header_end..header_end + cmdsize].copy_from_slice(&cmd);
+    bytes[16..20].copy_from_slice(&(ncmds + 1).to_le_bytes());
+    bytes[20..24].copy_from_slice(&((sizeofcmds + cmdsize) as u32).to_le_bytes());
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_dylib_is_idempotent_and_valid() {
+        // Minimal 64-bit Mach-O header with 1 LC_SEGMENT_64 whose first section starts at 4096.
+        let mut buf = vec![0u8; 8192];
+        buf[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        let seg_size: u32 = 72 + 80; // LC_SEGMENT_64 + 1 section_64
+        buf[20..24].copy_from_slice(&seg_size.to_le_bytes()); // sizeofcmds
+        buf[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        buf[36..40].copy_from_slice(&seg_size.to_le_bytes());
+        buf[32 + 64..32 + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+        buf[32 + 72 + 48..32 + 72 + 52].copy_from_slice(&4096u32.to_le_bytes()); // section offset
+
+        let dylib = "@executable_path/../Frameworks/libfenice_mod.dylib";
+        assert!(!has_dylib(&buf, dylib));
+        assert!(inject_dylib(&mut buf, dylib).unwrap());
+        assert!(has_dylib(&buf, dylib));
+        // Second call is a no-op.
+        assert!(!inject_dylib(&mut buf, dylib).unwrap());
+        assert_eq!(read_u32(&buf, 16), Some(2));
+    }
+}

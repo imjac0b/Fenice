@@ -1815,6 +1815,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "fenice-mod"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs 6.0.0",
+ "fenice-plugin-api",
+ "libc",
+ "libloading 0.8.9",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-event-logger"
+version = "0.1.0"
+dependencies = [
+ "fenice-plugin-api",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-window-tweaks"
+version = "0.1.0"
+dependencies = [
+ "fenice-plugin-api",
+]
+
+[[package]]
 name = "field-offset"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -4,7 +4,7 @@
 //! the one function that references the experiment's table entry and makes it return `Some(true)`.
 
 mod elf;
-mod macho;
+pub mod macho;
 mod pe;
 
 use std::collections::HashSet;

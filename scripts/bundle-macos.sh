@@ -3,15 +3,20 @@
 set -eu
 cd "$(dirname "$0")/.."
 profile="${1:-release}"
+export TOOLCHAINS="${TOOLCHAINS:-default,metal}"
 if [ "${2:-}" != --no-build ]; then
-  if [ "$profile" = release ]; then cargo build --release; else cargo build; fi
+  if [ "$profile" = release ]; then cargo build --workspace --release; else cargo build --workspace; fi
 fi
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 app="target/$profile/Fenice.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/plugins"
 cp "target/$profile/fenice" "$app/Contents/MacOS/Fenice"
+[ -f "target/$profile/libfenice_mod.dylib" ] && cp "target/$profile/libfenice_mod.dylib" "$app/Contents/Resources/libfenice_mod.dylib"
+for plugin in libwindow_tweaks.dylib libevent_logger.dylib; do
+  [ -f "target/$profile/$plugin" ] && cp "target/$profile/$plugin" "$app/Contents/Resources/plugins/$plugin"
+done
 [ -f assets/Fenice.icns ] && cp assets/Fenice.icns "$app/Contents/Resources/Fenice.icns"
 
 bundle_id="${FENICE_BUNDLE_ID:-io.github.imjac0b.Fenice}"

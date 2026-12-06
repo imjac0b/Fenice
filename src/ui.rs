@@ -10,6 +10,7 @@ use gpui::{
     Window, WindowAppearance, actions, div, img, prelude::*, px, relative, rgb,
 };
 
+use crate::client_mod;
 use crate::installer::{self, Cancel, Cancelled};
 use crate::manifest::{self, Release};
 use crate::platform::{self, Arch};
@@ -40,6 +41,12 @@ impl Installed {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Phoenix,
+    ClientMod,
+}
+
 #[derive(Clone, PartialEq)]
 enum Phase {
     Idle,
@@ -56,6 +63,7 @@ enum Message {
 
 pub struct Fenice {
     arch: Arch,
+    active_tab: ActiveTab,
     latest: Option<Release>,
     installed: Option<Installed>,
     phase: Phase,
@@ -73,6 +81,7 @@ impl Fenice {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             arch: platform::host_arch(),
+            active_tab: ActiveTab::Phoenix,
             latest: None,
             installed: None,
             phase: Phase::Idle,
@@ -255,6 +264,44 @@ impl Fenice {
             self.phase = Phase::Failed(format!("Could not show Phoenix: {error}").into());
             cx.notify();
         }
+    }
+
+    fn open_plugins_folder(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = client_mod::open_plugins_dir() {
+            self.phase = Phase::Failed(format!("Could not open plugins folder: {error}").into());
+            cx.notify();
+        }
+    }
+
+    fn inject_client_mod(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(path) = self.installed.as_ref().map(|i| i.path.clone()) else {
+            return;
+        };
+        self.phase = Phase::Working {
+            status: "Injecting Fenice client mod…".into(),
+            fraction: None,
+        };
+        cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { client_mod::inject_installed(&path) });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.phase = match result {
+                    Ok(()) => Phase::Finished(
+                        "Fenice client mod injected. Open Discord Settings → Fenice.".into(),
+                    ),
+                    Err(error) => Phase::Failed(format!("Client mod injection failed: {error:#}").into()),
+                };
+                this.refresh_installed();
+                cx.notify();
+            });
+        }));
     }
 
     fn update_fenice(&mut self, release: AppRelease, cx: &mut Context<Self>) {
@@ -448,7 +495,7 @@ impl Fenice {
     }
 
     fn render_header(&self, theme: Theme) -> impl IntoElement {
-        let icon = img(self.icon.clone()).size(px(52.)).flex_none();
+        let icon = img(self.icon.clone()).size(px(44.)).flex_none();
 
         div()
             .flex()
@@ -466,12 +513,26 @@ impl Fenice {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .gap_2()
-                            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("Fenice"))
                             .child(
                                 div()
+                                    .text_lg()
+                                    .line_height(px(22.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Fenice"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(theme.card)
+                                    .border_1()
+                                    .border_color(theme.border)
                                     .text_xs()
+                                    .line_height(px(14.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.secondary)
                                     .child(format!("v{}", self_update::CURRENT_VERSION)),
                             ),
@@ -480,9 +541,44 @@ impl Fenice {
                         div()
                             .text_xs()
                             .text_color(theme.secondary)
-                            .child("Installs and updates Discord Phoenix on this computer."),
+                            .child("Discord Phoenix updater and client mod"),
                     ),
             )
+    }
+
+    fn render_tabs(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |id: &'static str, label: &'static str, target: ActiveTab| {
+            let active = self.active_tab == target;
+            div()
+                .id(id)
+                .pb(px(8.))
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active { theme.text } else { theme.secondary })
+                .border_b_2()
+                .border_color(if active { theme.accent } else { gpui::transparent_black() })
+                .hover(move |this| this.text_color(theme.text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tab = target;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(20.))
+            .w_full()
+            .border_b_1()
+            .border_color(theme.card)
+            .child(tab("tab-phoenix", "Phoenix", ActiveTab::Phoenix))
+            .child(tab("tab-mod", "Client Mod", ActiveTab::ClientMod))
     }
 
     fn render_status_card(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -606,6 +702,140 @@ impl Fenice {
             .children(progress_bar)
     }
 
+    fn render_client_mod_tab(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.is_busy();
+        let injected = self
+            .installed
+            .as_ref()
+            .is_some_and(|i| client_mod::is_injected(&i.path));
+        let plugin_count = client_mod::installed_plugin_count();
+        let (title, title_color, detail) = match &self.phase {
+            Phase::Working { status, .. } => ("Working…", theme.text, status.to_string()),
+            Phase::Failed(msg) => ("Failed", theme.failure, msg.to_string()),
+            _ if self.installed.is_none() => (
+                "Phoenix not installed",
+                theme.text,
+                "Install Discord Phoenix first to inject the client mod.".to_owned(),
+            ),
+            _ if injected => (
+                "Active in Discord Settings",
+                theme.success,
+                format!("{plugin_count} plugin(s) installed in Fenice."),
+            ),
+            _ => (
+                "Not injected",
+                theme.text,
+                "Inject into Discord Phoenix to load plugins.".to_owned(),
+            ),
+        };
+        let inject_label = if injected { "Re-inject" } else { "Inject Mod" };
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘⇧F"
+        } else {
+            "Ctrl+Shift+F"
+        };
+
+        let row = |label: &'static str, right: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .py(px(9.))
+                .px(px(2.))
+                .border_b_1()
+                .border_color(theme.card)
+                .child(div().text_color(theme.secondary).child(label))
+                .child(right)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .px_4()
+                    .py(px(14.))
+                    .rounded_lg()
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(title_color)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.secondary)
+                                    .child(detail),
+                            ),
+                    )
+                    .when(self.installed.is_some(), |this| {
+                        this.child(div().flex_none().child(button(
+                            "inject-mod",
+                            inject_label,
+                            if injected { ButtonStyle::Plain } else { ButtonStyle::Prominent },
+                            !busy,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.inject_client_mod(cx)),
+                        )))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(theme.card)
+                    .text_sm()
+                    .child(row(
+                        "Installed plugins",
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(format!("{plugin_count} plugin(s)"))
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "Discord shortcut",
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(shortcut)
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "Plugins folder",
+                        button(
+                            "plugins-folder",
+                            "Open Folder",
+                            ButtonStyle::Plain,
+                            true,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.open_plugins_folder(cx)),
+                        )
+                        .into_any_element(),
+                    )),
+            )
+    }
+
     fn render_versions(&self, theme: Theme) -> impl IntoElement {
         let row = |label: &'static str, value: String| {
             div()
@@ -674,6 +904,9 @@ impl Fenice {
             .items_center()
             .gap_2()
             .w_full()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.card)
             .when(self.installed.is_some(), |this| {
                 this.child(button(
                     "open",
@@ -727,8 +960,14 @@ impl Render for Fenice {
                 "Segoe UI"
             })
             .child(self.render_header(theme))
-            .child(self.render_status_card(theme, cx))
-            .child(self.render_versions(theme))
+            .child(self.render_tabs(theme, cx))
+            .when(self.active_tab == ActiveTab::Phoenix, |this| {
+                this.child(self.render_status_card(theme, cx))
+                    .child(self.render_versions(theme))
+            })
+            .when(self.active_tab == ActiveTab::ClientMod, |this| {
+                this.child(self.render_client_mod_tab(theme, cx))
+            })
             .child(div().flex_1())
             .children(self.render_self_update(theme, cx))
             .child(self.render_actions(theme, cx))

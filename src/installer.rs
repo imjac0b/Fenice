@@ -122,6 +122,8 @@ fn place(
     }
 
     for bundle in &bundles {
+        report(format!("Injecting Fenice mod into {}…", file_name(bundle)), None);
+        let _ = crate::client_mod::inject_staged(bundle);
         report(format!("Re-signing {}…", file_name(bundle)), None);
         crate::sign::resign(bundle)?;
     }
@@ -147,6 +149,7 @@ fn place(
 ) -> Result<Vec<PathBuf>> {
     cancel.check()?;
     let destination = platform::install_dir();
+    let _ = crate::client_mod::inject_staged(staging);
     report("Installing Discord Phoenix…".into(), None);
     platform::quit_running(&destination)?;
     replace(&destination, staging, workspace)?;

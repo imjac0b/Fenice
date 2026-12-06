@@ -1,0 +1,14 @@
+[package]
+name = "fenice-plugin-window-tweaks"
+version = "0.1.0"
+edition = "2024"
+description = "Customize Discord Phoenix window title, opacity, and always-on-top behavior."
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "window_tweaks"
+crate-type = ["cdylib"]
+
+[dependencies]
+fenice-plugin-api = { path = "../../crates/fenice-plugin-api" }

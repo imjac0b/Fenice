@@ -1,3 +1,13 @@
+[workspace]
+members = [
+    ".",
+    "crates/fenice-plugin-api",
+    "crates/fenice-mod",
+    "plugins/window-tweaks",
+    "plugins/event-logger",
+]
+resolver = "3"
+
 [package]
 name = "fenice"
 version = "1.1.2"
