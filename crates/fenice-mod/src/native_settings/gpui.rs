@@ -237,7 +237,7 @@ pub fn locate(image: &LiveImage) -> Result<&'static GpuiBuilders, String> {
 
     let mut btn_calls = Vec::new();
     let mut pc = btn_ref + 4;
-    while pc < btn_ref + 0xB0 {
+    while pc < btn_ref + 0xF0 {
         let w = image.read_u32(pc);
         if let Some(target) = decode_bl(pc, w) {
             let real = image.follow_stub(target);

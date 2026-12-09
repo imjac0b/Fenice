@@ -1,0 +1,15 @@
+[package]
+name = "fenice-plugin-message-latency"
+version = "0.1.0"
+edition = "2024"
+description = "Measures Discord message send RTT, Gateway echo latency, and Gateway heartbeat ping."
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "message_latency"
+crate-type = ["cdylib"]
+
+[dependencies]
+fenice-plugin-api = { path = "../../crates/fenice-plugin-api" }
+serde_json = "1"

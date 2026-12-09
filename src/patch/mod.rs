@@ -1,20 +1,26 @@
-//! Port of DiscordPhoenixPatcher's `patchPhoenixHost` (src/lib/apk/native.ts, macho.ts and pe.ts).
+//! Port of DiscordPhoenixPatcher's `patchPhoenixHost` (src/native/host.ts, macho.ts, pe.ts, elf.ts).
 //!
-//! The Phoenix host gates access behind the `2026-11-phoenix-app-access` experiment. The patch finds
-//! the one function that references the experiment's table entry and makes it return `Some(true)`.
+//! The Phoenix host gates access behind the `2026-11-phoenix-app-access` and (since 2.0.101024)
+//! `2026-12-phoenix-app-access-desktop` experiments. The patch finds every function referencing
+//! each present experiment's table entry and makes it return `Some(true)`.
 
 mod elf;
 pub mod macho;
 mod pe;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
 
 use crate::platform::Arch;
 
-pub const EXPERIMENT: &str = "2026-11-phoenix-app-access";
+// The gate moved from a shared experiment to a platform-specific one in 2.0.101024,
+// so every experiment present in the host is patched.
+pub const EXPERIMENTS: &[&str] = &[
+    "2026-11-phoenix-app-access",
+    "2026-12-phoenix-app-access-desktop",
+];
 
 impl Arch {
     fn macho_machine(self) -> u32 {
@@ -80,9 +86,9 @@ struct Image<'a> {
     find_function: FunctionLookup<'a>,
 }
 
-/// Patches a Mach-O or PE Phoenix host in place and returns the file offset that was overwritten.
-pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<usize> {
-    let (code_start, evaluator) = {
+/// Patches a Mach-O, PE, or ELF Phoenix host in place and returns the file offsets that were overwritten.
+pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<Vec<usize>> {
+    let (code_start, evaluators) = {
         let bytes: &[u8] = bytes;
         let image = if bytes.starts_with(b"MZ") {
             let pe = std::rc::Rc::new(pe::Pe::parse(bytes)?);
@@ -133,35 +139,45 @@ pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<usize> {
             bail!("The Phoenix host is not a Mach-O, PE, or ELF executable.");
         };
 
-        let slots = experiment_slots(bytes, &image)?;
-        let references = match arch {
-            Arch::Arm64 => arm64_references(bytes, &image.code, &slots),
-            Arch::X64 => x64_references(bytes, &image.code, &slots),
-        };
-
         let patch_size = arch.return_true().len();
-        let mut evaluator = None;
-        for reference in references {
-            let offset = (image.find_function)(reference, patch_size)?;
-            if evaluator.is_some_and(|existing| existing != offset) {
-                bail!("Multiple Phoenix host functions reference {EXPERIMENT}.");
+        let mut evaluators = BTreeSet::new();
+        let mut present = false;
+        for &experiment in EXPERIMENTS {
+            let Some(slots) = experiment_slots(bytes, &image, experiment)? else {
+                // Builds older than the experiment simply do not carry it.
+                continue;
+            };
+            present = true;
+            let references = match arch {
+                Arch::Arm64 => arm64_references(bytes, &image.code, &slots),
+                Arch::X64 => x64_references(bytes, &image.code, &slots),
+            };
+            for reference in references {
+                evaluators.insert((image.find_function)(reference, patch_size)?);
             }
-            evaluator = Some(offset);
         }
-        let evaluator =
-            evaluator.ok_or_else(|| anyhow!("No Phoenix host function references {EXPERIMENT}."))?;
-        (image.code.range.start, evaluator)
+        if !present {
+            bail!("Missing Phoenix host experiment {}.", EXPERIMENTS.join(" or "));
+        }
+        if evaluators.is_empty() {
+            bail!("No Phoenix host function references {}.", EXPERIMENTS.join(" or "));
+        }
+        (image.code.range.start, evaluators)
     };
 
     // Rust returns Some(true) as 1 in the low byte of the return register.
-    let offset = code_start + evaluator;
     let return_true = arch.return_true();
-    bytes[offset..offset + return_true.len()].copy_from_slice(return_true);
-    Ok(offset)
+    let mut offsets = Vec::with_capacity(evaluators.len());
+    for evaluator in evaluators {
+        let offset = code_start + evaluator;
+        bytes[offset..offset + return_true.len()].copy_from_slice(return_true);
+        offsets.push(offset);
+    }
+    Ok(offsets)
 }
 
-fn experiment_slots(bytes: &[u8], image: &Image) -> Result<HashSet<u64>> {
-    let name = EXPERIMENT.as_bytes();
+fn experiment_slots(bytes: &[u8], image: &Image, experiment: &str) -> Result<Option<HashSet<u64>>> {
+    let name = experiment.as_bytes();
     let rodata = &bytes[image.rodata.range.clone()];
     let strings: HashSet<u64> = rodata
         .windows(name.len())
@@ -170,7 +186,7 @@ fn experiment_slots(bytes: &[u8], image: &Image) -> Result<HashSet<u64>> {
         .map(|(index, _)| image.rodata.address + index as u64)
         .collect();
     if strings.is_empty() {
-        bail!("Missing Phoenix host experiment {EXPERIMENT}.");
+        return Ok(None);
     }
 
     // Rust &str values are stored as (pointer, length) pairs.
@@ -211,9 +227,35 @@ fn experiment_slots(bytes: &[u8], image: &Image) -> Result<HashSet<u64>> {
     }
 
     if slots.is_empty() {
-        bail!("Missing Phoenix host table for experiment {EXPERIMENT}.");
+        bail!("Missing Phoenix host table for experiment {experiment}.");
     }
-    Ok(slots)
+
+    // Some builds reach the experiment definition through a pointer table such as the GOT,
+    // so follow one level of indirection and let the reference scan see those loads too.
+    let definitions = slots.clone();
+    if image.relocations.is_empty() {
+        for segment in &image.data_segments {
+            let data = &bytes[segment.range.clone()];
+            let mut offset = ((8 - segment.address % 8) % 8) as usize;
+            while offset + 8 <= data.len() {
+                if read_u64(data, offset)
+                    .and_then(|value| (image.decode_pointer)(value))
+                    .is_some_and(|pointer| definitions.contains(&pointer))
+                {
+                    slots.insert(segment.address + offset as u64);
+                }
+                offset += 8;
+            }
+        }
+    } else {
+        for &(address, addend) in &image.relocations {
+            if definitions.contains(&addend) && address % 8 == 0 {
+                slots.insert(address);
+            }
+        }
+    }
+
+    Ok(Some(slots))
 }
 
 fn arm64_references(bytes: &[u8], code: &Section, slots: &HashSet<u64>) -> Vec<CodeRange> {

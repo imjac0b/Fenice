@@ -1,0 +1,15 @@
+[package]
+name = "fenice-plugin-split-large-messages"
+version = "0.1.0"
+edition = "2024"
+description = "Automatically splits outgoing Discord messages longer than 2000 characters into clean chunks."
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "split_large_messages"
+crate-type = ["cdylib"]
+
+[dependencies]
+fenice-plugin-api = { path = "../../crates/fenice-plugin-api" }
+serde_json = "1"

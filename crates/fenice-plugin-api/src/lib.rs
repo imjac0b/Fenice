@@ -12,7 +12,7 @@ use std::str;
 use serde::{Deserialize, Serialize};
 
 /// Current plugin ABI version. Host refuses plugins with a mismatched version.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Symbol name looked up by the Fenice mod loader in every plugin dynamic library.
 pub const ENTRY_SYMBOL: &[u8] = b"fenice_plugin_entry\0";
@@ -154,6 +154,64 @@ pub enum PluginEvent {
         name: String,
         payload: serde_json::Value,
     },
+    /// A Discord message arrived over the Gateway (`MESSAGE_CREATE`).
+    MessageCreated {
+        id: String,
+        channel_id: String,
+        guild_id: Option<String>,
+        author_id: String,
+        author_name: String,
+        content: String,
+        nonce: Option<String>,
+        timestamp: String,
+    },
+    /// A Discord message was edited (`MESSAGE_UPDATE`).
+    MessageUpdated {
+        id: String,
+        channel_id: String,
+        content: Option<String>,
+        edited_timestamp: Option<String>,
+    },
+    /// A Discord message was deleted (`MESSAGE_DELETE` / `MESSAGE_DELETE_BULK`).
+    MessageDeleted {
+        id: String,
+        channel_id: String,
+        suppressed: bool,
+    },
+    /// An outgoing Discord REST `POST /channels/{id}/messages` completed.
+    MessageSent {
+        channel_id: String,
+        content: String,
+        nonce: Option<String>,
+        http_latency_ms: u64,
+        status: u16,
+    },
+    /// A Discord Gateway heartbeat ACK (`op: 11`) round-trip measurement.
+    GatewayLatency { rtt_ms: u64 },
+}
+
+/// Outgoing Discord message intercepted before sending to the REST API.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutgoingMessage {
+    pub channel_id: String,
+    pub content: String,
+    #[serde(default)]
+    pub nonce: Option<String>,
+}
+
+/// Action returned by `FenicePlugin::on_before_send_message`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+pub enum OutgoingMessageAction {
+    /// Leave the message unchanged.
+    #[default]
+    Continue,
+    /// Replace the message content with a new string.
+    Replace(String),
+    /// Split the message into multiple sequential messages.
+    Split(Vec<String>),
+    /// Cancel sending this message.
+    Cancel,
 }
 
 /// Snapshot of host runtime information.
@@ -195,6 +253,14 @@ pub struct PluginVTable {
     pub on_setting_changed:
         extern "C" fn(host: *const HostVTable, key: StrSlice, value_json: StrSlice),
     pub on_action: extern "C" fn(host: *const HostVTable, action_id: StrSlice),
+    pub on_before_send_message: extern "C" fn(
+        host: *const HostVTable,
+        msg_json: StrSlice,
+        out_buf: *mut u8,
+        out_cap: usize,
+    ) -> usize,
+    pub should_suppress_message_delete:
+        extern "C" fn(host: *const HostVTable, channel_id: StrSlice, message_id: StrSlice) -> bool,
 }
 
 // SAFETY: HostVTable contains function pointers and an opaque thread-safe host context pointer.
@@ -343,6 +409,27 @@ pub trait FenicePlugin: Default + Send + 'static {
     fn on_setting_changed(&mut self, _host: &Host, _key: &str, _value: &SettingValue) {}
 
     fn on_action(&mut self, _host: &Host, _action_id: &str) {}
+
+    /// Called before an outgoing Discord message is sent. Return `Replace`, `Split`, or `Cancel`
+    /// to modify or intercept it.
+    fn on_before_send_message(
+        &mut self,
+        _host: &Host,
+        _msg: &OutgoingMessage,
+    ) -> OutgoingMessageAction {
+        OutgoingMessageAction::Continue
+    }
+
+    /// Called when a `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` frame arrives from the Gateway.
+    /// Return `true` to suppress the delete frame so the message remains visible in Discord.
+    fn should_suppress_message_delete(
+        &mut self,
+        _host: &Host,
+        _channel_id: &str,
+        _message_id: &str,
+    ) -> bool {
+        false
+    }
 }
 
 #[doc(hidden)]
@@ -459,6 +546,66 @@ macro_rules! declare_plugin {
             }));
         }
 
+        extern "C" fn __fenice_on_before_send_message(
+            host: *const $crate::HostVTable,
+            msg_json: $crate::StrSlice,
+            out_buf: *mut u8,
+            out_cap: usize,
+        ) -> usize {
+            let result = $crate::__private::catch_unwind($crate::__private::AssertUnwindSafe(|| {
+                let Some(host) = (unsafe { $crate::Host::from_raw(host) }) else {
+                    return 0;
+                };
+                let raw = unsafe { msg_json.as_str() };
+                let Ok(msg) = $crate::__private::serde_json::from_str::<$crate::OutgoingMessage>(raw)
+                else {
+                    return 0;
+                };
+                let mut guard = __fenice_instance().lock().unwrap_or_else(|e| e.into_inner());
+                let action = <$plugin_ty as $crate::FenicePlugin>::on_before_send_message(
+                    &mut *guard,
+                    &host,
+                    &msg,
+                );
+                if matches!(action, $crate::OutgoingMessageAction::Continue) {
+                    return 0;
+                }
+                let Ok(bytes) = $crate::__private::serde_json::to_vec(&action) else {
+                    return 0;
+                };
+                if bytes.is_empty() || out_buf.is_null() || out_cap < bytes.len() {
+                    return 0;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+                }
+                bytes.len()
+            }));
+            result.unwrap_or(0)
+        }
+
+        extern "C" fn __fenice_should_suppress_message_delete(
+            host: *const $crate::HostVTable,
+            channel_id: $crate::StrSlice,
+            message_id: $crate::StrSlice,
+        ) -> bool {
+            let result = $crate::__private::catch_unwind($crate::__private::AssertUnwindSafe(|| {
+                let Some(host) = (unsafe { $crate::Host::from_raw(host) }) else {
+                    return false;
+                };
+                let channel_id = unsafe { channel_id.as_str() };
+                let message_id = unsafe { message_id.as_str() };
+                let mut guard = __fenice_instance().lock().unwrap_or_else(|e| e.into_inner());
+                <$plugin_ty as $crate::FenicePlugin>::should_suppress_message_delete(
+                    &mut *guard,
+                    &host,
+                    channel_id,
+                    message_id,
+                )
+            }));
+            result.unwrap_or(false)
+        }
+
         static __FENICE_VTABLE: $crate::PluginVTable = $crate::PluginVTable {
             abi_version: $crate::ABI_VERSION,
             manifest_json: __fenice_manifest_json,
@@ -467,6 +614,8 @@ macro_rules! declare_plugin {
             on_event: __fenice_on_event,
             on_setting_changed: __fenice_on_setting_changed,
             on_action: __fenice_on_action,
+            on_before_send_message: __fenice_on_before_send_message,
+            should_suppress_message_delete: __fenice_should_suppress_message_delete,
         };
 
         #[unsafe(no_mangle)]

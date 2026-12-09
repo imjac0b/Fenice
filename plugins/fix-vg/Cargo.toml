@@ -1,0 +1,15 @@
+[package]
+name = "fenice-plugin-fix-vg"
+version = "0.1.0"
+edition = "2024"
+description = "Automatically rewrites selected social links through fix.vg before sending messages."
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "fix_vg"
+crate-type = ["cdylib"]
+
+[dependencies]
+fenice-plugin-api = { path = "../../crates/fenice-plugin-api" }
+serde_json = "1"

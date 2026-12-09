@@ -239,10 +239,10 @@ mod tests {
                     let host = find(&tar, executables)?;
                     let _ = fs::remove_file(&tar);
                     let mut bytes = host.clone();
-                    let offset = crate::patch::patch(&mut bytes, arch)?;
+                    let offsets = crate::patch::patch(&mut bytes, arch)?;
                     let path = out.join(format!("{platform}-{}.host", arch.name()));
                     fs::write(&path, &host)?;
-                    Ok(format!("{platform} {} {} offset {offset}", arch.name(), release.version))
+                    Ok(format!("{platform} {} {} offsets {offsets:?}", arch.name(), release.version))
                 })
             })
             .collect();

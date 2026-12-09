@@ -9,6 +9,8 @@ mod macos;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native_settings;
 pub mod paths;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod proxy;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

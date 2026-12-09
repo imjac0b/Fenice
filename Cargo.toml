@@ -5,6 +5,10 @@ members = [
     "crates/fenice-mod",
     "plugins/window-tweaks",
     "plugins/event-logger",
+    "plugins/message-logger",
+    "plugins/message-latency",
+    "plugins/split-large-messages",
+    "plugins/fix-vg",
 ]
 resolver = "3"
 

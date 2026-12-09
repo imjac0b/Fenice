@@ -17,11 +17,32 @@ pub const MOD_DYLIB_NAME: &str = if cfg!(target_os = "macos") {
 const DYLIB_LOAD_PATH: &str = "@executable_path/../Frameworks/libfenice_mod.dylib";
 
 const STARTER_PLUGINS: &[&str] = if cfg!(target_os = "macos") {
-    &["libwindow_tweaks.dylib", "libevent_logger.dylib"]
+    &[
+        "libwindow_tweaks.dylib",
+        "libevent_logger.dylib",
+        "libmessage_logger.dylib",
+        "libmessage_latency.dylib",
+        "libsplit_large_messages.dylib",
+        "libfix_vg.dylib",
+    ]
 } else if cfg!(windows) {
-    &["window_tweaks.dll", "event_logger.dll"]
+    &[
+        "window_tweaks.dll",
+        "event_logger.dll",
+        "message_logger.dll",
+        "message_latency.dll",
+        "split_large_messages.dll",
+        "fix_vg.dll",
+    ]
 } else {
-    &["libwindow_tweaks.so", "libevent_logger.so"]
+    &[
+        "libwindow_tweaks.so",
+        "libevent_logger.so",
+        "libmessage_logger.so",
+        "libmessage_latency.so",
+        "libsplit_large_messages.so",
+        "libfix_vg.so",
+    ]
 };
 
 /// Directory where Fenice plugins live (`~/Library/Application Support/Fenice/plugins` on macOS).

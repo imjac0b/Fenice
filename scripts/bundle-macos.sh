@@ -14,7 +14,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/plugins"
 cp "target/$profile/fenice" "$app/Contents/MacOS/Fenice"
 [ -f "target/$profile/libfenice_mod.dylib" ] && cp "target/$profile/libfenice_mod.dylib" "$app/Contents/Resources/libfenice_mod.dylib"
-for plugin in libwindow_tweaks.dylib libevent_logger.dylib; do
+for plugin in libwindow_tweaks.dylib libevent_logger.dylib libmessage_logger.dylib libmessage_latency.dylib libsplit_large_messages.dylib libfix_vg.dylib; do
   [ -f "target/$profile/$plugin" ] && cp "target/$profile/$plugin" "$app/Contents/Resources/plugins/$plugin"
 done
 [ -f assets/Fenice.icns ] && cp assets/Fenice.icns "$app/Contents/Resources/Fenice.icns"

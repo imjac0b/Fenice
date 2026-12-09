@@ -1,0 +1,15 @@
+[package]
+name = "fenice-plugin-message-logger"
+version = "0.1.0"
+edition = "2024"
+description = "Logs deleted and edited Discord messages and optionally keeps deleted messages visible in chat."
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "message_logger"
+crate-type = ["cdylib"]
+
+[dependencies]
+fenice-plugin-api = { path = "../../crates/fenice-plugin-api" }
+serde_json = "1"

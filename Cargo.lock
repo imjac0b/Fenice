@@ -1819,12 +1819,19 @@ name = "fenice-mod"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "dirs 6.0.0",
  "fenice-plugin-api",
+ "flate2",
+ "httparse",
  "libc",
  "libloading 0.8.9",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha1_smol",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1837,6 +1844,38 @@ dependencies = [
 
 [[package]]
 name = "fenice-plugin-event-logger"
+version = "0.1.0"
+dependencies = [
+ "fenice-plugin-api",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-fix-vg"
+version = "0.1.0"
+dependencies = [
+ "fenice-plugin-api",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-message-latency"
+version = "0.1.0"
+dependencies = [
+ "fenice-plugin-api",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-message-logger"
+version = "0.1.0"
+dependencies = [
+ "fenice-plugin-api",
+ "serde_json",
+]
+
+[[package]]
+name = "fenice-plugin-split-large-messages"
 version = "0.1.0"
 dependencies = [
  "fenice-plugin-api",

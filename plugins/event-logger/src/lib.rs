@@ -75,6 +75,7 @@ impl FenicePlugin for EventLogger {
             } => {
                 host.info_log(format!("Custom event `{name}` from {source_plugin}: {payload}"));
             }
+            _ => {}
         }
     }
 

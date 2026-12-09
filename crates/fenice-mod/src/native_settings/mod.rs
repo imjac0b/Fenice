@@ -5,7 +5,7 @@
 //! controls directly inside Discord's Settings scroll viewport — no AppKit overlay.
 
 mod gpui;
-mod macho_mem;
+pub(crate) mod macho_mem;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,6 +96,8 @@ pub fn install() {
             format!("Native GPUI Settings hook skipped: {err}"),
         );
     }
+
+    crate::proxy::install_and_start(&image);
 }
 
 fn install_inner(image: &LiveImage) -> Result<(), String> {
@@ -207,7 +209,8 @@ fn find_settings_section(image: &LiveImage) -> Result<(usize, usize), String> {
         .function_bounds(ref_pc)
         .ok_or("section function has no LC_FUNCTION_STARTS entry")?;
 
-    // Track registers holding `x0` (`host_state`) and find `ldrb wN, [xS, #offset]`.
+    // Track registers holding `x0` (`host_state`) and find `ldrb wN, [xS, #offset]`,
+    // or match `ldrb wRt, [xRn, #off]; cmp wRt, #pages` (when LLVM outlines the prologue `mov`).
     let mut state_regs: Vec<u32> = vec![0];
     let limit = (fn_start + 0x180).min(fn_end);
     let mut pc = fn_start;
@@ -219,10 +222,27 @@ fn find_settings_section(image: &LiveImage) -> Result<(usize, usize), String> {
         }
         // `ldrb wRt, [xRn, #imm]` (`(w & 0xFFC0_0000) == 0x3940_0000`)
         if (w & 0xFFC0_0000) == 0x3940_0000 {
+            let rt = w & 31;
             let rn = (w >> 5) & 31;
             let off = ((w >> 10) & 0xFFF) as usize;
-            if state_regs.contains(&rn) && (0x100..=0x2000).contains(&off) {
-                return Ok((fn_start, off));
+            if (0x100..=0x2000).contains(&off) {
+                if state_regs.contains(&rn) {
+                    return Ok((fn_start, off));
+                }
+                // Check next 1..=2 instructions for `cmp wRt, #imm` (switch over SettingsPage enum).
+                for delta in [4usize, 8usize] {
+                    if pc + delta < fn_end {
+                        let nw = image.read_u32(pc + delta);
+                        // 32-bit `subs wzr, wRn, #imm12` (`(nw & 0xFFC0_001F) == 0x7100_001F`).
+                        if (nw & 0xFFC0_001F) == 0x7100_001F {
+                            let cmp_rn = (nw >> 5) & 31;
+                            let cmp_imm = (nw >> 10) & 0xFFF;
+                            if cmp_rn == rt && (16..=48).contains(&cmp_imm) {
+                                return Ok((fn_start, off));
+                            }
+                        }
+                    }
+                }
             }
         }
         pc += 4;

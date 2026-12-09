@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use fenice_plugin_api::{
-    ABI_VERSION, ENTRY_SYMBOL, HostInfo, HostVTable, LogLevel, PluginEvent, PluginManifest,
-    PluginVTable, SettingDef, SettingKind, SettingValue, StrSlice,
+    ABI_VERSION, ENTRY_SYMBOL, HostInfo, HostVTable, LogLevel, OutgoingMessage,
+    OutgoingMessageAction, PluginEvent, PluginManifest, PluginVTable, SettingDef, SettingKind,
+    SettingValue, StrSlice,
 };
 use libloading::Library;
 use serde::{Deserialize, Serialize};
@@ -585,6 +586,88 @@ impl FeniceRuntime {
         for plugin in plugins {
             (plugin.vtable.on_event)(&*plugin.host_vtable, slice);
         }
+    }
+
+    /// Runs all loaded plugins' `on_before_send_message` pipeline in deterministic plugin-ID order.
+    pub fn run_before_send_message(&self, msg: &OutgoingMessage) -> OutgoingMessageAction {
+        let mut plugins: Vec<(String, Arc<LoadedPlugin>)> = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .loaded
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        if plugins.is_empty() {
+            return OutgoingMessageAction::Continue;
+        }
+        plugins.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut chunks = vec![msg.content.clone()];
+        let mut buf = vec![0u8; 256 * 1024];
+
+        for (_, plugin) in plugins {
+            let mut next_chunks = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let sub = OutgoingMessage {
+                    channel_id: msg.channel_id.clone(),
+                    content: chunk.clone(),
+                    nonce: msg.nonce.clone(),
+                };
+                let Ok(json) = serde_json::to_string(&sub) else {
+                    next_chunks.push(chunk);
+                    continue;
+                };
+                let written = (plugin.vtable.on_before_send_message)(
+                    &*plugin.host_vtable,
+                    StrSlice::from_str(&json),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+                if written == 0 || written > buf.len() {
+                    next_chunks.push(chunk);
+                    continue;
+                }
+                match serde_json::from_slice::<OutgoingMessageAction>(&buf[..written]) {
+                    Ok(OutgoingMessageAction::Continue) => next_chunks.push(chunk),
+                    Ok(OutgoingMessageAction::Replace(new_text)) => next_chunks.push(new_text),
+                    Ok(OutgoingMessageAction::Split(parts)) => {
+                        if parts.is_empty() {
+                            next_chunks.push(chunk);
+                        } else {
+                            next_chunks.extend(parts);
+                        }
+                    }
+                    Ok(OutgoingMessageAction::Cancel) => return OutgoingMessageAction::Cancel,
+                    Err(_) => next_chunks.push(chunk),
+                }
+            }
+            chunks = next_chunks;
+        }
+
+        if chunks.len() > 1 {
+            OutgoingMessageAction::Split(chunks)
+        } else if chunks.len() == 1 && chunks[0] != msg.content {
+            OutgoingMessageAction::Replace(chunks.into_iter().next().unwrap())
+        } else {
+            OutgoingMessageAction::Continue
+        }
+    }
+
+    /// Queries all loaded plugins to see whether a Gateway `MESSAGE_DELETE` frame should be suppressed.
+    pub fn should_suppress_message_delete(&self, channel_id: &str, message_id: &str) -> bool {
+        let plugins: Vec<Arc<LoadedPlugin>> = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.loaded.values().cloned().collect()
+        };
+        let ch = StrSlice::from_str(channel_id);
+        let id = StrSlice::from_str(message_id);
+        for plugin in plugins {
+            if (plugin.vtable.should_suppress_message_delete)(&*plugin.host_vtable, ch, id) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Updates a plugin setting, persists it, and notifies the live plugin without holding `self.store`.
