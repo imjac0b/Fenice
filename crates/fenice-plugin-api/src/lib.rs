@@ -12,7 +12,7 @@ use std::str;
 use serde::{Deserialize, Serialize};
 
 /// Current plugin ABI version. Host refuses plugins with a mismatched version.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Symbol name looked up by the Fenice mod loader in every plugin dynamic library.
 pub const ENTRY_SYMBOL: &[u8] = b"fenice_plugin_entry\0";
@@ -214,6 +214,46 @@ pub enum OutgoingMessageAction {
     Cancel,
 }
 
+/// Incoming Discord Gateway message event delivered to `FenicePlugin::on_incoming_message`
+/// before it is rendered by Discord Phoenix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IncomingMessage {
+    Create {
+        id: String,
+        channel_id: String,
+        author_id: String,
+        author_name: String,
+        content: String,
+        #[serde(default)]
+        nonce: Option<String>,
+    },
+    Update {
+        id: String,
+        channel_id: String,
+        content: String,
+    },
+    Delete {
+        id: String,
+        channel_id: String,
+    },
+}
+
+/// Action returned by `FenicePlugin::on_incoming_message` to customize how a message is
+/// displayed client-side inside Discord Phoenix.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+pub enum IncomingMessageAction {
+    /// Leave the incoming Gateway frame untouched.
+    #[default]
+    Continue,
+    /// Rewrite the message's client-side `content` (for `Delete`, converts the frame into a
+    /// client-side `MESSAGE_UPDATE` showing the rewritten content in place).
+    ReplaceContent(String),
+    /// Suppress a `Delete` frame without modifying the message content.
+    Suppress,
+}
+
 /// Snapshot of host runtime information.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HostInfo {
@@ -254,6 +294,12 @@ pub struct PluginVTable {
         extern "C" fn(host: *const HostVTable, key: StrSlice, value_json: StrSlice),
     pub on_action: extern "C" fn(host: *const HostVTable, action_id: StrSlice),
     pub on_before_send_message: extern "C" fn(
+        host: *const HostVTable,
+        msg_json: StrSlice,
+        out_buf: *mut u8,
+        out_cap: usize,
+    ) -> usize,
+    pub on_incoming_message: extern "C" fn(
         host: *const HostVTable,
         msg_json: StrSlice,
         out_buf: *mut u8,
@@ -420,6 +466,17 @@ pub trait FenicePlugin: Default + Send + 'static {
         OutgoingMessageAction::Continue
     }
 
+    /// Called before an incoming Discord Gateway message (`Create`, `Update`, or `Delete`) is
+    /// forwarded to Discord Phoenix. Return `ReplaceContent` to annotate or restyle the message
+    /// client-side inside Discord's chat UI, or `Suppress` to keep a deleted message.
+    fn on_incoming_message(
+        &mut self,
+        _host: &Host,
+        _msg: &IncomingMessage,
+    ) -> IncomingMessageAction {
+        IncomingMessageAction::Continue
+    }
+
     /// Called when a `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` frame arrives from the Gateway.
     /// Return `true` to suppress the delete frame so the message remains visible in Discord.
     fn should_suppress_message_delete(
@@ -584,6 +641,44 @@ macro_rules! declare_plugin {
             result.unwrap_or(0)
         }
 
+        extern "C" fn __fenice_on_incoming_message(
+            host: *const $crate::HostVTable,
+            msg_json: $crate::StrSlice,
+            out_buf: *mut u8,
+            out_cap: usize,
+        ) -> usize {
+            let result = $crate::__private::catch_unwind($crate::__private::AssertUnwindSafe(|| {
+                let Some(host) = (unsafe { $crate::Host::from_raw(host) }) else {
+                    return 0;
+                };
+                let raw = unsafe { msg_json.as_str() };
+                let Ok(msg) = $crate::__private::serde_json::from_str::<$crate::IncomingMessage>(raw)
+                else {
+                    return 0;
+                };
+                let mut guard = __fenice_instance().lock().unwrap_or_else(|e| e.into_inner());
+                let action = <$plugin_ty as $crate::FenicePlugin>::on_incoming_message(
+                    &mut *guard,
+                    &host,
+                    &msg,
+                );
+                if matches!(action, $crate::IncomingMessageAction::Continue) {
+                    return 0;
+                }
+                let Ok(bytes) = $crate::__private::serde_json::to_vec(&action) else {
+                    return 0;
+                };
+                if bytes.is_empty() || out_buf.is_null() || out_cap < bytes.len() {
+                    return 0;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+                }
+                bytes.len()
+            }));
+            result.unwrap_or(0)
+        }
+
         extern "C" fn __fenice_should_suppress_message_delete(
             host: *const $crate::HostVTable,
             channel_id: $crate::StrSlice,
@@ -615,6 +710,7 @@ macro_rules! declare_plugin {
             on_setting_changed: __fenice_on_setting_changed,
             on_action: __fenice_on_action,
             on_before_send_message: __fenice_on_before_send_message,
+            on_incoming_message: __fenice_on_incoming_message,
             should_suppress_message_delete: __fenice_should_suppress_message_delete,
         };
 

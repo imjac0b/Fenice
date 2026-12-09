@@ -1,8 +1,8 @@
 //! Message Logger plugin for Fenice (Discord Phoenix).
 //!
-//! Caches incoming Discord messages, logs edits (`before -> after`) and deletes to
-//! `~/Library/Application Support/Fenice/message-log.jsonl` + the Fenice log, and can optionally
-//! suppress `MESSAGE_DELETE` frames so deleted messages stay visible in Discord Phoenix.
+//! Caches incoming Discord messages, renders client-side edit history and deleted-message
+//! markers directly inside Discord's chat UI (using native `~~strikethrough~~` and `-#` subtext),
+//! and logs edits/deletes to `~/Library/Application Support/Fenice/message-log.jsonl`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
@@ -12,8 +12,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fenice_plugin_api::{
-    FenicePlugin, Host, PluginEvent, PluginManifest, SettingDef, SettingKind, SettingValue,
-    declare_plugin,
+    FenicePlugin, Host, IncomingMessage, IncomingMessageAction, PluginEvent, PluginManifest,
+    SettingDef, SettingKind, SettingValue, declare_plugin,
 };
 use serde_json::json;
 
@@ -26,12 +26,14 @@ struct CachedMessage {
     author_id: String,
     author_name: String,
     content: String,
+    edit_history: Vec<String>,
     timestamp: String,
 }
 
 #[derive(Default)]
 pub struct MessageLoggerPlugin {
     keep_deleted_in_chat: bool,
+    show_edits_in_chat: bool,
     log_deletes: bool,
     log_edits: bool,
     toast_notifications: bool,
@@ -97,6 +99,37 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn format_deleted_chat_content(orig: &str) -> String {
+    let trimmed = orig.trim();
+    if trimmed.is_empty() {
+        "-# 🗑 Deleted".to_owned()
+    } else {
+        let struck = trimmed
+            .lines()
+            .map(|line| {
+                if line.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("~~{}~~", line.replace("~~", "\\~\\~"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{struck}\n-# 🗑 Deleted")
+    }
+}
+
+fn format_edited_chat_content(new_content: &str, history: &[String]) -> String {
+    let mut out = new_content.to_owned();
+    for old in history.iter().rev().take(3) {
+        let preview = truncate_preview(old, 180).replace("~~", "\\~\\~");
+        if !preview.is_empty() {
+            out.push_str(&format!("\n-# ✏️ Edited · before: ~~{preview}~~"));
+        }
+    }
+    out
+}
+
 impl FenicePlugin for MessageLoggerPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
@@ -104,12 +137,18 @@ impl FenicePlugin for MessageLoggerPlugin {
             name: "Message Logger".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             author: "Fenice".into(),
-            description: "Logs deleted and edited Discord messages and keeps deleted messages visible in chat.".into(),
+            description: "Shows deleted & edited message history directly inside Discord chat and logs to disk.".into(),
             settings: vec![
                 SettingDef {
                     key: "keep_deleted_in_chat".into(),
-                    label: "Keep Deleted Messages in Chat".into(),
-                    description: "Suppress MESSAGE_DELETE frames so deleted messages remain visible in Discord.".into(),
+                    label: "Show Deleted Messages in Chat".into(),
+                    description: "Keep deleted messages in chat marked with strikethrough and a Deleted badge.".into(),
+                    kind: SettingKind::Toggle { default: true },
+                },
+                SettingDef {
+                    key: "show_edits_in_chat".into(),
+                    label: "Show Edit History in Chat".into(),
+                    description: "Append previous message text under edited messages client-side.".into(),
                     kind: SettingKind::Toggle { default: true },
                 },
                 SettingDef {
@@ -127,8 +166,8 @@ impl FenicePlugin for MessageLoggerPlugin {
                 SettingDef {
                     key: "toast_notifications".into(),
                     label: "Toast Notifications".into(),
-                    description: "Show a toast when a cached message is deleted or edited.".into(),
-                    kind: SettingKind::Toggle { default: true },
+                    description: "Also show a popup toast when a cached message is deleted or edited.".into(),
+                    kind: SettingKind::Toggle { default: false },
                 },
                 SettingDef {
                     key: "save_to_disk".into(),
@@ -158,13 +197,14 @@ impl FenicePlugin for MessageLoggerPlugin {
 
     fn on_load(&mut self, host: &Host) -> Result<(), String> {
         self.keep_deleted_in_chat = host.get_bool("keep_deleted_in_chat", true);
+        self.show_edits_in_chat = host.get_bool("show_edits_in_chat", true);
         self.log_deletes = host.get_bool("log_deletes", true);
         self.log_edits = host.get_bool("log_edits", true);
-        self.toast_notifications = host.get_bool("toast_notifications", true);
+        self.toast_notifications = host.get_bool("toast_notifications", false);
         self.save_to_disk = host.get_bool("save_to_disk", true);
         host.info_log(format!(
-            "Message Logger active (keep_deleted={}, save_to_disk={})",
-            self.keep_deleted_in_chat, self.save_to_disk
+            "Message Logger active (in_chat_delete={}, in_chat_edit={}, save_to_disk={})",
+            self.keep_deleted_in_chat, self.show_edits_in_chat, self.save_to_disk
         ));
         Ok(())
     }
@@ -173,6 +213,7 @@ impl FenicePlugin for MessageLoggerPlugin {
         if let SettingValue::Bool(b) = value {
             match key {
                 "keep_deleted_in_chat" => self.keep_deleted_in_chat = *b,
+                "show_edits_in_chat" => self.show_edits_in_chat = *b,
                 "log_deletes" => self.log_deletes = *b,
                 "log_edits" => self.log_edits = *b,
                 "toast_notifications" => self.toast_notifications = *b,
@@ -180,6 +221,44 @@ impl FenicePlugin for MessageLoggerPlugin {
                 _ => {}
             }
             host.info_log(format!("Message Logger `{key}` = {b}"));
+        }
+    }
+
+    fn on_incoming_message(
+        &mut self,
+        _host: &Host,
+        msg: &IncomingMessage,
+    ) -> IncomingMessageAction {
+        match msg {
+            IncomingMessage::Update { id, content, .. } => {
+                if !self.show_edits_in_chat {
+                    return IncomingMessageAction::Continue;
+                }
+                if let Some(prev) = self.cache.get(id)
+                    && prev.content != *content
+                    && !prev.content.is_empty()
+                {
+                    let mut history = prev.edit_history.clone();
+                    history.push(prev.content.clone());
+                    return IncomingMessageAction::ReplaceContent(format_edited_chat_content(
+                        content, &history,
+                    ));
+                }
+                IncomingMessageAction::Continue
+            }
+            IncomingMessage::Delete { id, .. } => {
+                if !self.keep_deleted_in_chat {
+                    return IncomingMessageAction::Continue;
+                }
+                if let Some(cached) = self.cache.get(id) {
+                    IncomingMessageAction::ReplaceContent(format_deleted_chat_content(
+                        &cached.content,
+                    ))
+                } else {
+                    IncomingMessageAction::Suppress
+                }
+            }
+            IncomingMessage::Create { .. } => IncomingMessageAction::Continue,
         }
     }
 
@@ -213,6 +292,7 @@ impl FenicePlugin for MessageLoggerPlugin {
                             author_id: author_id.clone(),
                             author_name: author_name.clone(),
                             content: content.clone(),
+                            edit_history: Vec::new(),
                             timestamp: timestamp.clone(),
                         },
                     );
@@ -235,6 +315,7 @@ impl FenicePlugin for MessageLoggerPlugin {
                     let author = prev.author_name.clone();
                     let author_id = prev.author_id.clone();
                     let guild_id = prev.guild_id.clone();
+                    prev.edit_history.push(old_content.clone());
                     prev.content = new_content.clone();
                     self.edited_count += 1;
 

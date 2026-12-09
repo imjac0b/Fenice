@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use fenice_plugin_api::{LogLevel, PluginEvent};
+use fenice_plugin_api::{IncomingMessage, IncomingMessageAction, LogLevel, PluginEvent};
 use flate2::{Compress, Compression, FlushCompress};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -475,6 +475,17 @@ fn process_upstream_gateway_frame(
                     .unwrap_or("")
                     .to_owned();
 
+                let incoming_action = host::runtime().run_on_incoming_message(
+                    &IncomingMessage::Create {
+                        id: id.clone(),
+                        channel_id: channel_id.clone(),
+                        author_id: author_id.clone(),
+                        author_name: author_name.clone(),
+                        content: content.clone(),
+                        nonce: nonce.clone(),
+                    },
+                );
+
                 host::runtime().broadcast_event(&PluginEvent::MessageCreated {
                     id,
                     channel_id,
@@ -485,6 +496,18 @@ fn process_upstream_gateway_frame(
                     nonce,
                     timestamp,
                 });
+
+                if opcode == OP_TEXT
+                    && let IncomingMessageAction::ReplaceContent(new_content) = incoming_action
+                {
+                    let mut mutated = val;
+                    if let Some(obj) = mutated.get_mut("d").and_then(|v| v.as_object_mut()) {
+                        obj.insert("content".to_owned(), Value::String(new_content));
+                    }
+                    if let Ok(bytes) = serde_json::to_vec(&mutated) {
+                        return (true, bytes);
+                    }
+                }
             }
         }
         "MESSAGE_UPDATE" => {
@@ -503,12 +526,34 @@ fn process_upstream_gateway_frame(
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned);
 
+                let incoming_action = if let Some(ref text) = content {
+                    host::runtime().run_on_incoming_message(&IncomingMessage::Update {
+                        id: id.clone(),
+                        channel_id: channel_id.clone(),
+                        content: text.clone(),
+                    })
+                } else {
+                    IncomingMessageAction::Continue
+                };
+
                 host::runtime().broadcast_event(&PluginEvent::MessageUpdated {
                     id,
                     channel_id,
                     content,
                     edited_timestamp,
                 });
+
+                if opcode == OP_TEXT
+                    && let IncomingMessageAction::ReplaceContent(new_content) = incoming_action
+                {
+                    let mut mutated = val;
+                    if let Some(obj) = mutated.get_mut("d").and_then(|v| v.as_object_mut()) {
+                        obj.insert("content".to_owned(), Value::String(new_content));
+                    }
+                    if let Ok(bytes) = serde_json::to_vec(&mutated) {
+                        return (true, bytes);
+                    }
+                }
             }
         }
         "MESSAGE_DELETE" => {
@@ -518,13 +563,43 @@ fn process_upstream_gateway_frame(
                     .get("channel_id")
                     .and_then(snowflake_to_string)
                     .unwrap_or_default();
-                let suppressed =
-                    host::runtime().should_suppress_message_delete(&channel_id, &id);
+                let incoming_action =
+                    host::runtime().run_on_incoming_message(&IncomingMessage::Delete {
+                        id: id.clone(),
+                        channel_id: channel_id.clone(),
+                    });
+                let suppressed = !matches!(incoming_action, IncomingMessageAction::Continue)
+                    || host::runtime().should_suppress_message_delete(&channel_id, &id);
                 host::runtime().broadcast_event(&PluginEvent::MessageDeleted {
-                    id,
-                    channel_id,
+                    id: id.clone(),
+                    channel_id: channel_id.clone(),
                     suppressed,
                 });
+
+                if opcode == OP_TEXT
+                    && let IncomingMessageAction::ReplaceContent(new_content) = incoming_action
+                {
+                    // Convert `MESSAGE_DELETE` into a client-side `MESSAGE_UPDATE` preserving `s`
+                    // so Discord renders the deleted banner/strikethrough in place with no seq gap.
+                    let mut update_d = serde_json::Map::new();
+                    update_d.insert("id".to_owned(), Value::String(id));
+                    update_d.insert("channel_id".to_owned(), Value::String(channel_id));
+                    if let Some(guild_id) = d.get("guild_id").cloned() {
+                        update_d.insert("guild_id".to_owned(), guild_id);
+                    }
+                    update_d.insert("content".to_owned(), Value::String(new_content));
+
+                    let mut mutated = serde_json::Map::new();
+                    mutated.insert("op".to_owned(), Value::Number(0.into()));
+                    mutated.insert("t".to_owned(), Value::String("MESSAGE_UPDATE".to_owned()));
+                    if let Some(s) = val.get("s").cloned() {
+                        mutated.insert("s".to_owned(), s);
+                    }
+                    mutated.insert("d".to_owned(), Value::Object(update_d));
+                    if let Ok(bytes) = serde_json::to_vec(&Value::Object(mutated)) {
+                        return (true, bytes);
+                    }
+                }
                 if suppressed {
                     return (false, Vec::new());
                 }

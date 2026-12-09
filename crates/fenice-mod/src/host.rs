@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use fenice_plugin_api::{
-    ABI_VERSION, ENTRY_SYMBOL, HostInfo, HostVTable, LogLevel, OutgoingMessage,
-    OutgoingMessageAction, PluginEvent, PluginManifest, PluginVTable, SettingDef, SettingKind,
-    SettingValue, StrSlice,
+    ABI_VERSION, ENTRY_SYMBOL, HostInfo, HostVTable, IncomingMessage, IncomingMessageAction,
+    LogLevel, OutgoingMessage, OutgoingMessageAction, PluginEvent, PluginManifest, PluginVTable,
+    SettingDef, SettingKind, SettingValue, StrSlice,
 };
 use libloading::Library;
 use serde::{Deserialize, Serialize};
@@ -651,6 +651,67 @@ impl FeniceRuntime {
             OutgoingMessageAction::Replace(chunks.into_iter().next().unwrap())
         } else {
             OutgoingMessageAction::Continue
+        }
+    }
+
+    /// Queries all loaded plugins to customize or suppress an incoming Gateway message client-side.
+    pub fn run_on_incoming_message(&self, msg: &IncomingMessage) -> IncomingMessageAction {
+        let mut plugins: Vec<(String, Arc<LoadedPlugin>)> = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .loaded
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        if plugins.is_empty() {
+            return IncomingMessageAction::Continue;
+        }
+        plugins.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut current = msg.clone();
+        let mut replaced: Option<String> = None;
+        let mut suppressed = false;
+        let mut buf = vec![0u8; 256 * 1024];
+
+        for (_, plugin) in plugins {
+            let Ok(json) = serde_json::to_string(&current) else {
+                continue;
+            };
+            let written = (plugin.vtable.on_incoming_message)(
+                &*plugin.host_vtable,
+                StrSlice::from_str(&json),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+            if written == 0 || written > buf.len() {
+                continue;
+            }
+            match serde_json::from_slice::<IncomingMessageAction>(&buf[..written]) {
+                Ok(IncomingMessageAction::Continue) => {}
+                Ok(IncomingMessageAction::ReplaceContent(new_content)) => {
+                    match &mut current {
+                        IncomingMessage::Create { content, .. }
+                        | IncomingMessage::Update { content, .. } => {
+                            *content = new_content.clone();
+                        }
+                        IncomingMessage::Delete { .. } => {}
+                    }
+                    replaced = Some(new_content);
+                }
+                Ok(IncomingMessageAction::Suppress) => {
+                    suppressed = true;
+                }
+                Err(_) => {}
+            }
+        }
+
+        if let Some(content) = replaced {
+            IncomingMessageAction::ReplaceContent(content)
+        } else if suppressed {
+            IncomingMessageAction::Suppress
+        } else {
+            IncomingMessageAction::Continue
         }
     }
 
