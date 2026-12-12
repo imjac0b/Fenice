@@ -199,14 +199,31 @@ fn patch_discord_endpoints(image: &LiveImage, port: u16) -> Result<(), String> {
         jump_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
 
+    let mut str_slot_bytes = [0u8; 16];
+    str_slot_bytes[..8].copy_from_slice(&(local_api.as_ptr() as usize).to_ne_bytes());
+    str_slot_bytes[8..16].copy_from_slice(&local_api.len().to_ne_bytes());
+    let static_slots = image.find_static_str_slots(api_str_addr, 19);
+
     unsafe {
         image.write_code(api_fn_addr, &jump_bytes)?;
+        for &slot_addr in &static_slots {
+            image.write_data(slot_addr, &str_slot_bytes)?;
+        }
         image.write_code(gw_str_addr, local_gw.as_bytes())?;
 
         if let Some(addr) = zstd_addr {
             image.write_code(addr, b"zlib-stream")?;
         }
     }
+
+    host::runtime().log(
+        "fenice-proxy",
+        LogLevel::Info,
+        format!(
+            "Redirected Discord API ({} static slot(s) + api_origin hook) and Gateway -> 127.0.0.1:{port}",
+            static_slots.len()
+        ),
+    );
 
     Ok(())
 }

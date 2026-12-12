@@ -43,6 +43,7 @@ pub struct LiveImage {
     pub text_len: usize,
     pub const_addr: usize,
     pub const_len: usize,
+    data_ranges: Vec<(usize, usize)>,
     pub func_starts: Vec<usize>,
 }
 
@@ -65,6 +66,7 @@ impl LiveImage {
         let mut text_len = 0usize;
         let mut const_addr = 0usize;
         let mut const_len = 0usize;
+        let mut data_ranges: Vec<(usize, usize)> = Vec::new();
         let mut linkedit_vm = 0usize;
         let mut linkedit_fileoff = 0usize;
         let mut fstarts_off = 0usize;
@@ -102,6 +104,11 @@ impl LiveImage {
                         } else if s_segname == "__TEXT" && sectname == "__const" {
                             const_addr = (s_addr as isize + slide) as usize;
                             const_len = s_size;
+                        } else if (s_segname == "__DATA_CONST" || s_segname == "__DATA")
+                            && (sectname == "__const" || sectname == "__data")
+                            && s_size >= 16
+                        {
+                            data_ranges.push(((s_addr as isize + slide) as usize, s_size));
                         }
                     }
                 }
@@ -147,6 +154,7 @@ impl LiveImage {
             text_len,
             const_addr,
             const_len,
+            data_ranges,
             func_starts,
         })
     }
@@ -229,6 +237,52 @@ impl LiveImage {
             i += 4;
         }
         out
+    }
+
+    /// Finds every 8-byte-aligned 16-byte Rust `&str` `(ptr, len)` slot in `__DATA_CONST`/`__DATA`
+    /// matching `(target_ptr, target_len)`.
+    pub fn find_static_str_slots(&self, target_ptr: usize, target_len: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &(base, len) in &self.data_ranges {
+            let bytes = unsafe { slice::from_raw_parts(base as *const u8, len) };
+            let mut off = 0usize;
+            while off + 16 <= bytes.len() {
+                let ptr = usize::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
+                let slen = usize::from_ne_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                if ptr == target_ptr && slen == target_len {
+                    out.push(base + off);
+                }
+                off += 8;
+            }
+        }
+        out
+    }
+
+    /// Writes bytes into `__DATA_CONST` / `__DATA` via `mach_vm_protect(VM_PROT_COPY)`.
+    pub unsafe fn write_data(&self, addr: usize, bytes: &[u8]) -> Result<(), String> {
+        let page_size = 0x4000usize;
+        let page = addr & !(page_size - 1);
+        let end = (addr + bytes.len() + page_size - 1) & !(page_size - 1);
+        let size = (end - page) as u64;
+        let task = unsafe { mach_task_self() };
+
+        let kr = unsafe {
+            mach_vm_protect(
+                task,
+                page as u64,
+                size,
+                0,
+                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+            )
+        };
+        if kr != 0 {
+            return Err(format!("mach_vm_protect RW failed (kr={kr}) at {addr:#x}"));
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        }
+        Ok(())
     }
 
     /// Writes bytes into `__TEXT` (code or `__const`) via `mach_vm_protect(VM_PROT_COPY)`.
