@@ -26,11 +26,17 @@ The patch and the signing step are ports of [Vendicated/DiscordPhoenixPatcher](h
 
 The stable Discord desktop client now ships with a built-in switch to Phoenix, but it's gated behind a server-side rollout and a Nitro requirement. The **Stable Client** tab unlocks it on your machine, so Discord fetches and runs Phoenix through its own updater — Fenice never downloads Phoenix itself.
 
-- **Switch to Phoenix** patches the stable client's `discord_desktop_core` module (`core.asar`, in the user-data folder, outside the signed `/Applications` bundle, so no re-signing is needed). An injected driver uses Discord's own updater to install Phoenix and points the launcher at it.
-- To get past the "Get Nitro" screen, Fenice also runs its Mach-O access-gate patch (and re-signs) on the Phoenix host the client downloads — the same patch it applies when it installs Phoenix itself.
+- **Switch to Phoenix** patches the stable client's `discord_desktop_core` module (`core.asar`, in Discord's own data folder, so no re-signing is needed). An injected driver uses Discord's own updater to install Phoenix and points the launcher at it.
+- To get past the "Get Nitro" screen, Fenice also runs its access-gate patch on the Phoenix host the client downloads (Mach-O plus an ad-hoc re-sign on macOS, PE on Windows, ELF on Linux) — the same patch it applies when it installs Phoenix itself.
 - **Switch back to stable** points the launcher back at the stable app, and **Remove** restores the original `core.asar`.
 
-Discord replaces these files when it updates the module or Phoenix, so re-run the switch if it stops working. macOS only for now.
+Discord replaces these files when it updates the module or Phoenix, so re-run the switch if it stops working.
+
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| `core.asar` patched in | `~/Library/Application Support/discord` | `%LOCALAPPDATA%\Discord` (user data and switch flag in `%APPDATA%\discord`) | `~/.config/discord`, or the Flatpak (`~/.var/app/com.discordapp.Discord`) or snap equivalent |
+| Quitting Discord | AppleScript quit | Ends its processes (closing the window only hides it in the tray) | SIGTERM, then a kill after 12 seconds |
+| Reopening Discord | `open -a Discord` | `Update.exe --processStart Discord.exe` | `discord` on `PATH` (or the usual install folders), `flatpak run`, or the snap |
 
 The **Client Mod** controls live on the **Phoenix** tab, since the mod only applies to Phoenix.
 
