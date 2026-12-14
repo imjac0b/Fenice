@@ -10,6 +10,7 @@ mod platform;
 mod self_update;
 #[cfg(target_os = "macos")]
 mod sign;
+mod stable_patch;
 mod tray;
 mod ui;
 
@@ -48,7 +49,7 @@ fn open_or_focus_window(cx: &mut App) {
         return;
     }
 
-    let bounds = Bounds::centered(None, size(px(460.), px(510.)), cx);
+    let bounds = Bounds::centered(None, size(px(460.), px(560.)), cx);
     let _ = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

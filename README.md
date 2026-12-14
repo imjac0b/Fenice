@@ -4,6 +4,8 @@ A macOS, Windows, and Linux app that installs and updates Discord Phoenix. It's 
 
 Fenice downloads the latest Phoenix desktop build from Discord's own update server, patches out the account access gate, and moves it into place. The Phoenix build is otherwise unchanged.
 
+It can also leave Phoenix to Discord: the **Stable Client** tab patches the stable Discord client so it switches *itself* to Phoenix (see [Switching the stable client](#switching-the-stable-client)), without Fenice downloading anything.
+
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Installs to | `/Applications` | `%LOCALAPPDATA%\Programs\Discord Phoenix`, plus a Start Menu shortcut | `~/.local/share/discord-phoenix`, plus a `.desktop` entry |
@@ -19,6 +21,18 @@ Fenice downloads the latest Phoenix desktop build from Discord's own update serv
 6. Runs in the menu bar / system tray when you close the window, checks for Discord Phoenix and Fenice updates every 30 minutes, sends a native notification when a new version is found, and can self-update Fenice from GitHub Releases.
 
 The patch and the signing step are ports of [Vendicated/DiscordPhoenixPatcher](https://github.com/Vendicated/DiscordPhoenixPatcher) and its [PR #5](https://github.com/Vendicated/DiscordPhoenixPatcher/pull/5).
+
+## Switching the stable client
+
+The stable Discord desktop client now ships with a built-in switch to Phoenix, but it's gated behind a server-side rollout and a Nitro requirement. The **Stable Client** tab unlocks it on your machine, so Discord fetches and runs Phoenix through its own updater — Fenice never downloads Phoenix itself.
+
+- **Switch to Phoenix** patches the stable client's `discord_desktop_core` module (`core.asar`, in the user-data folder, outside the signed `/Applications` bundle, so no re-signing is needed). An injected driver uses Discord's own updater to install Phoenix and points the launcher at it.
+- To get past the "Get Nitro" screen, Fenice also runs its Mach-O access-gate patch (and re-signs) on the Phoenix host the client downloads — the same patch it applies when it installs Phoenix itself.
+- **Switch back to stable** points the launcher back at the stable app, and **Remove** restores the original `core.asar`.
+
+Discord replaces these files when it updates the module or Phoenix, so re-run the switch if it stops working. macOS only for now.
+
+The **Client Mod** controls live on the **Phoenix** tab, since the mod only applies to Phoenix.
 
 ## Running on macOS
 

@@ -15,6 +15,7 @@ use crate::installer::{self, Cancel, Cancelled};
 use crate::manifest::{self, Release};
 use crate::platform::{self, Arch};
 use crate::self_update::{self, AppRelease};
+use crate::stable_patch::{self, Distribution};
 use crate::FeniceUpdate;
 
 actions!(fenice, [CheckForUpdates, Install, Quit]);
@@ -44,7 +45,7 @@ impl Installed {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Phoenix,
-    ClientMod,
+    StableClient,
 }
 
 #[derive(Clone, PartialEq)]
@@ -66,6 +67,7 @@ pub struct Fenice {
     active_tab: ActiveTab,
     latest: Option<Release>,
     installed: Option<Installed>,
+    stable: stable_patch::Status,
     phase: Phase,
     cancel: Option<Cancel>,
     updating_self: bool,
@@ -84,6 +86,7 @@ impl Fenice {
             active_tab: ActiveTab::Phoenix,
             latest: None,
             installed: None,
+            stable: stable_patch::status(),
             phase: Phase::Idle,
             cancel: None,
             updating_self: false,
@@ -125,6 +128,7 @@ impl Fenice {
                 };
                 Installed { path, version, foreign_version }
             });
+        self.stable = stable_patch::status();
     }
 
     // MARK: Actions
@@ -304,6 +308,71 @@ impl Fenice {
         }));
     }
 
+    /// Queues a distribution switch in the stable client and relaunches it so it runs the switch.
+    fn switch_stable(&mut self, target: Distribution, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let working = match target {
+            Distribution::Phoenix => "Patching Discord and queueing the switch to Phoenix…",
+            Distribution::App => "Queueing the switch back to stable Discord…",
+        };
+        self.phase = Phase::Working { status: working.into(), fraction: None };
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            // Quit Discord first so Fenice never rewrites a running, memory-mapped binary.
+            stable_patch::quit_discord()?;
+            stable_patch::request_switch(target)?;
+            stable_patch::open_discord()?;
+            anyhow::Ok(target)
+        });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.phase = match result {
+                    Ok(Distribution::Phoenix) => Phase::Finished(
+                        "Discord is reopening. It will download Phoenix in the background, then relaunch into Phoenix.".into(),
+                    ),
+                    Ok(Distribution::App) => Phase::Finished(
+                        "Discord is reopening on the stable client.".into(),
+                    ),
+                    Err(error) => Phase::Failed(format!("{error:#}").into()),
+                };
+                this.refresh_installed();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Removes Fenice's patch from the stable client's core.asar.
+    fn unpatch_stable(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.phase = Phase::Working { status: "Removing the Fenice patch…".into(), fraction: None };
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { stable_patch::unpatch() });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.phase = match result {
+                    Ok(()) => Phase::Finished("Patch removed. Reopen Discord to apply.".into()),
+                    Err(error) => Phase::Failed(format!("{error:#}").into()),
+                };
+                this.refresh_installed();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_discord(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = stable_patch::open_discord() {
+            self.phase = Phase::Failed(format!("Could not open Discord: {error}").into());
+            cx.notify();
+        }
+    }
+
     fn update_fenice(&mut self, release: AppRelease, cx: &mut Context<Self>) {
         if self.updating_self {
             return;
@@ -453,6 +522,37 @@ fn button(
     }
 }
 
+/// A smaller button for sitting inline inside an info row, so the row doesn't get tall.
+fn small_button(
+    id: &'static str,
+    label: &'static str,
+    style: ButtonStyle,
+    enabled: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (background, hover, text) = match style {
+        ButtonStyle::Plain => (theme.button, theme.button_hover, theme.text),
+        ButtonStyle::Prominent => (theme.accent, theme.accent_hover, gpui::white()),
+    };
+    let base = div()
+        .id(id)
+        .px(px(10.))
+        .py(px(3.))
+        .rounded_md()
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .bg(background)
+        .text_color(text)
+        .when(style == ButtonStyle::Plain, |this| this.border_1().border_color(theme.border))
+        .child(label);
+    if enabled {
+        base.cursor_pointer().hover(move |this| this.bg(hover)).on_click(on_click)
+    } else {
+        base.opacity(0.45)
+    }
+}
+
 impl Fenice {
     fn status_summary(&self) -> (SharedString, SharedString) {
         match &self.phase {
@@ -578,7 +678,7 @@ impl Fenice {
             .border_b_1()
             .border_color(theme.card)
             .child(tab("tab-phoenix", "Phoenix", ActiveTab::Phoenix))
-            .child(tab("tab-mod", "Client Mod", ActiveTab::ClientMod))
+            .child(tab("tab-stable", "Stable Client", ActiveTab::StableClient))
     }
 
     fn render_status_card(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -702,37 +802,160 @@ impl Fenice {
             .children(progress_bar)
     }
 
-    fn render_client_mod_tab(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The Phoenix tab's lower section: version/arch rows plus the client mod (Phoenix-only), which
+    /// used to be its own tab.
+    fn render_phoenix_details(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
+        let installed = self.installed.is_some();
         let injected = self
             .installed
             .as_ref()
             .is_some_and(|i| client_mod::is_injected(&i.path));
         let plugin_count = client_mod::installed_plugin_count();
-        let (title, title_color, detail) = match &self.phase {
-            Phase::Working { status, .. } => ("Working…", theme.text, status.to_string()),
-            Phase::Failed(msg) => ("Failed", theme.failure, msg.to_string()),
-            _ if self.installed.is_none() => (
-                "Phoenix not installed",
+
+        let row = |label: &'static str, right: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .py(px(6.))
+                .px(px(2.))
+                .border_b_1()
+                .border_color(theme.card)
+                .child(div().text_color(theme.secondary).child(label))
+                .child(right)
+        };
+        let value = |text: String| {
+            div().font_weight(gpui::FontWeight::MEDIUM).child(text).into_any_element()
+        };
+
+        // Client mod lives here because it only applies to Phoenix: status plus an inject button.
+        let mod_cell = if !installed {
+            div().text_color(theme.secondary).child("Install Phoenix first").into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if injected { theme.success } else { theme.secondary })
+                        .child(if injected { "Active" } else { "Not injected" }),
+                )
+                .child(small_button(
+                    "inject-mod",
+                    if injected { "Re-inject" } else { "Inject" },
+                    if injected { ButtonStyle::Plain } else { ButtonStyle::Prominent },
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.inject_client_mod(cx)),
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .border_t_1()
+            .border_color(theme.card)
+            .text_sm()
+            .child(row("Installed", value(self.installed_description())))
+            .child(row("Latest", value(self.latest_description())))
+            .child(row("Architecture", value(self.arch.label().into())))
+            .child(row("Client mod", mod_cell))
+            .child(row(
+                "Plugins",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child(format!("{plugin_count}")))
+                    .child(small_button(
+                        "plugins-folder",
+                        "Open Folder",
+                        ButtonStyle::Plain,
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.open_plugins_folder(cx)),
+                    ))
+                    .into_any_element(),
+            ))
+    }
+
+    fn render_stable_tab(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.is_busy();
+        let installed = self.stable.core.is_some();
+        let patched = self.stable.patched;
+        let on_phoenix = self.stable.launcher == Some(Distribution::Phoenix);
+        let pending = self.stable.pending;
+
+        let (title, title_color, detail) = match (&self.phase, installed, pending, on_phoenix) {
+            (Phase::Working { status, .. }, ..) => ("Working…", theme.text, status.to_string()),
+            (Phase::Failed(msg), ..) => ("Failed", theme.failure, msg.to_string()),
+            (_, false, ..) => (
+                "Discord (stable) not found",
                 theme.text,
-                "Install Discord Phoenix first to inject the client mod.".to_owned(),
+                "Install the stable Discord desktop client first.".to_owned(),
             ),
-            _ if injected => (
-                "Active in Discord Settings",
+            (_, _, Some(_), _) => (
+                "Switch pending",
+                theme.text,
+                "Open Discord to finish.".to_owned(),
+            ),
+            (_, _, None, true) => (
+                "On Phoenix",
                 theme.success,
-                format!("{plugin_count} plugin(s) installed in Fenice."),
+                "The launcher starts Discord Phoenix.".to_owned(),
             ),
-            _ => (
-                "Not injected",
+            (_, _, None, false) => (
+                "Stable client",
                 theme.text,
-                "Inject into Discord Phoenix to load plugins.".to_owned(),
+                "Unlock Discord's own switch to Phoenix.".to_owned(),
             ),
         };
-        let inject_label = if injected { "Re-inject" } else { "Inject Mod" };
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘⇧F"
+
+        // The primary action: open Discord to finish a pending switch, else toggle the distribution.
+        let primary: Option<gpui::AnyElement> = if !installed {
+            None
+        } else if pending.is_some() {
+            Some(
+                button(
+                    "stable-open",
+                    "Open Discord",
+                    ButtonStyle::Prominent,
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.open_discord(cx)),
+                )
+                .into_any_element(),
+            )
+        } else if on_phoenix {
+            Some(
+                button(
+                    "stable-to-app",
+                    "Switch back to stable",
+                    ButtonStyle::Plain,
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.switch_stable(Distribution::App, cx)),
+                )
+                .into_any_element(),
+            )
         } else {
-            "Ctrl+Shift+F"
+            Some(
+                button(
+                    "stable-to-phoenix",
+                    "Switch to Phoenix",
+                    ButtonStyle::Prominent,
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.switch_stable(Distribution::Phoenix, cx)),
+                )
+                .into_any_element(),
+            )
         };
 
         let row = |label: &'static str, right: gpui::AnyElement| {
@@ -741,13 +964,14 @@ impl Fenice {
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .py(px(9.))
+                .py(px(6.))
                 .px(px(2.))
                 .border_b_1()
                 .border_color(theme.card)
                 .child(div().text_color(theme.secondary).child(label))
                 .child(right)
         };
+        let value = |text: String| div().font_weight(gpui::FontWeight::MEDIUM).child(text).into_any_element();
 
         div()
             .flex()
@@ -781,85 +1005,43 @@ impl Fenice {
                                     .text_color(title_color)
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.secondary)
-                                    .child(detail),
-                            ),
+                            .child(div().text_xs().text_color(theme.secondary).child(detail)),
                     )
-                    .when(self.installed.is_some(), |this| {
-                        this.child(div().flex_none().child(button(
-                            "inject-mod",
-                            inject_label,
-                            if injected { ButtonStyle::Plain } else { ButtonStyle::Prominent },
-                            !busy,
-                            theme,
-                            cx.listener(|this, _, _, cx| this.inject_client_mod(cx)),
-                        )))
-                    }),
+                    .children(primary.map(|primary| div().flex_none().child(primary))),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(theme.card)
-                    .text_sm()
-                    .child(row(
-                        "Installed plugins",
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(format!("{plugin_count} plugin(s)"))
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        "Discord shortcut",
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(shortcut)
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        "Plugins folder",
-                        button(
-                            "plugins-folder",
-                            "Open Folder",
-                            ButtonStyle::Plain,
-                            true,
-                            theme,
-                            cx.listener(|this, _, _, cx| this.open_plugins_folder(cx)),
-                        )
-                        .into_any_element(),
-                    )),
-            )
-    }
-
-    fn render_versions(&self, theme: Theme) -> impl IntoElement {
-        let row = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .py(px(9.))
-                .px(px(2.))
-                .border_b_1()
-                .border_color(theme.card)
-                .child(div().text_color(theme.secondary).child(label))
-                .child(div().font_weight(gpui::FontWeight::MEDIUM).child(value))
-        };
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.card)
-            .text_sm()
-            .child(row("Installed", self.installed_description()))
-            .child(row("Latest", self.latest_description()))
-            .child(row("Architecture", self.arch.label().into()))
+            .when(installed, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(theme.card)
+                        .text_sm()
+                        .child(row(
+                            "Launcher starts",
+                            value(if on_phoenix { "Discord Phoenix".into() } else { "Stable Discord".into() }),
+                        ))
+                        .child(row(
+                            "Fenice patch",
+                            value(if patched { "Applied".into() } else { "Not applied".into() }),
+                        ))
+                        .when(patched, |this| {
+                            this.child(row(
+                                "Patch",
+                                small_button(
+                                    "stable-unpatch",
+                                    "Remove",
+                                    ButtonStyle::Plain,
+                                    !busy,
+                                    theme,
+                                    cx.listener(|this, _, _, cx| this.unpatch_stable(cx)),
+                                )
+                                .into_any_element(),
+                            ))
+                        }),
+                )
+            })
     }
 
     fn render_self_update(&self, theme: Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -963,10 +1145,10 @@ impl Render for Fenice {
             .child(self.render_tabs(theme, cx))
             .when(self.active_tab == ActiveTab::Phoenix, |this| {
                 this.child(self.render_status_card(theme, cx))
-                    .child(self.render_versions(theme))
+                    .child(self.render_phoenix_details(theme, cx))
             })
-            .when(self.active_tab == ActiveTab::ClientMod, |this| {
-                this.child(self.render_client_mod_tab(theme, cx))
+            .when(self.active_tab == ActiveTab::StableClient, |this| {
+                this.child(self.render_stable_tab(theme, cx))
             })
             .child(div().flex_1())
             .children(self.render_self_update(theme, cx))
