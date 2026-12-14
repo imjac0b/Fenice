@@ -216,6 +216,7 @@ mod tests {
     /// Downloads every desktop build and patches its host in memory. Slow and online, so opt-in:
     /// `FENICE_TEST_DIR=/some/dir cargo test --release -- --ignored real_packages --nocapture`.
     /// The unpatched hosts are left in that folder for comparison with the web patcher.
+    /// Set `FENICE_TEST_PLATFORM=osx` (or `win`, `linux`) to test one platform only.
     #[test]
     #[ignore]
     fn real_packages() {
@@ -228,8 +229,10 @@ mod tests {
             ("linux", Arch::X64, &["bin/DiscordDevelopment", "bin/discord-phoenix"][..]),
             ("linux", Arch::Arm64, &["bin/DiscordDevelopment", "bin/discord-phoenix"][..]),
         ];
+        let only = std::env::var("FENICE_TEST_PLATFORM").ok();
         let handles: Vec<_> = targets
             .into_iter()
+            .filter(|(platform, ..)| only.as_deref().is_none_or(|only| only == *platform))
             .map(|(platform, arch, executables)| {
                 let out = out.clone();
                 std::thread::spawn(move || -> Result<String> {

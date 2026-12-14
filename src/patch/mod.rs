@@ -17,9 +17,17 @@ use crate::platform::Arch;
 
 // The gate moved from a shared experiment to a platform-specific one in 2.0.101024,
 // so every experiment present in the host is patched.
+// Later monthly names are listed ahead of time, matching the web patcher.
 pub const EXPERIMENTS: &[&str] = &[
     "2026-11-phoenix-app-access",
+    "2026-12-phoenix-app-access",
     "2026-12-phoenix-app-access-desktop",
+    "2027-01-phoenix-app-access",
+    "2027-01-phoenix-app-access-desktop",
+    "2027-02-phoenix-app-access",
+    "2027-02-phoenix-app-access-desktop",
+    "2027-03-phoenix-app-access",
+    "2027-03-phoenix-app-access-desktop",
 ];
 
 impl Arch {
@@ -143,8 +151,9 @@ pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<Vec<usize>> {
         let mut evaluators = BTreeSet::new();
         let mut present = false;
         for &experiment in EXPERIMENTS {
+            // Builds older than the experiment simply do not carry it, and a name with no
+            // table is only a string, not a definition.
             let Some(slots) = experiment_slots(bytes, &image, experiment)? else {
-                // Builds older than the experiment simply do not carry it.
                 continue;
             };
             present = true;
@@ -227,8 +236,57 @@ fn experiment_slots(bytes: &[u8], image: &Image, experiment: &str) -> Result<Opt
     }
 
     if slots.is_empty() {
-        bail!("Missing Phoenix host table for experiment {experiment}.");
+        return Ok(None);
     }
+
+    // Since 2.0.101497 experiment definitions may put slice fields (such as treatment values)
+    // before the name slice, so code points at the struct base. Walk back up to two slices.
+    let image_end = image
+        .data_segments
+        .iter()
+        .map(|segment| segment.address + segment.range.len() as u64)
+        .chain([image.rodata.address + image.rodata.range.len() as u64])
+        .max()
+        .unwrap_or(0);
+    let is_data_pointer = |pointer: u64| pointer >= image.rodata.address && pointer < image_end;
+    let has_small_length = |data: &[u8], offset: usize| {
+        read_u32(data, offset + 8).is_some_and(|length| length > 0 && length <= 256)
+            && read_u32(data, offset + 12) == Some(0)
+    };
+    let relocated: HashSet<u64> = image
+        .relocations
+        .iter()
+        .filter(|(_, addend)| is_data_pointer(*addend))
+        .map(|(address, _)| *address)
+        .collect();
+    let mut preceding = Vec::new();
+    for &slot in &slots {
+        let Some(segment) = image
+            .data_segments
+            .iter()
+            .find(|segment| slot >= segment.address && slot < segment.address + segment.range.len() as u64)
+        else {
+            continue;
+        };
+        let data = &bytes[segment.range.clone()];
+        let offset = (slot - segment.address) as usize;
+        for step in 1..=2 {
+            let Some(previous) = offset.checked_sub(step * 16) else { break };
+            if !has_small_length(data, previous) {
+                break;
+            }
+            let address = segment.address + previous as u64;
+            let inline = read_u64(data, previous)
+                .and_then(|value| (image.decode_pointer)(value))
+                .is_some_and(is_data_pointer);
+            // ELF RELA leaves the pointer zero and keeps it in a relocation addend.
+            if !inline && !relocated.contains(&address) {
+                break;
+            }
+            preceding.push(address);
+        }
+    }
+    slots.extend(preceding);
 
     // Some builds reach the experiment definition through a pointer table such as the GOT,
     // so follow one level of indirection and let the reference scan see those loads too.
