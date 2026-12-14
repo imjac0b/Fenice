@@ -12,6 +12,7 @@ pub(super) struct MachO<'a> {
     pub data_segments: Vec<Section>,
     sections: HashMap<String, (Section, bool)>,
     function_starts: Option<std::ops::Range<usize>>,
+    symtab: Option<(usize, usize, usize, usize)>,
     pointer_format: Option<u16>,
     text_base: u64,
 }
@@ -36,6 +37,7 @@ impl<'a> MachO<'a> {
         let mut data_segments = Vec::new();
         let mut sections = HashMap::new();
         let mut function_starts = None;
+        let mut symtab = None;
         let mut pointer_format = None;
         let mut text_base = 0;
 
@@ -88,6 +90,14 @@ impl<'a> MachO<'a> {
                         sections.insert(key, (section, flags & 0x8000_0400 != 0));
                     }
                 }
+                0x2 => {
+                    // LC_SYMTAB
+                    let symoff = u32_at(command + 8)? as usize;
+                    let nsyms = u32_at(command + 12)? as usize;
+                    let stroff = u32_at(command + 16)? as usize;
+                    let strsize = u32_at(command + 20)? as usize;
+                    symtab = Some((symoff, nsyms, stroff, strsize));
+                }
                 0x26 => {
                     // LC_FUNCTION_STARTS
                     let offset = u32_at(command + 8)? as usize;
@@ -122,9 +132,48 @@ impl<'a> MachO<'a> {
             data_segments,
             sections,
             function_starts,
+            symtab,
             pointer_format,
             text_base,
         })
+    }
+
+    /// Resolves a defined Mach-O symbol name to its file offset inside `__TEXT,__text`.
+    pub fn find_symbol_offset(&self, symbol: &str) -> Result<usize> {
+        let Some((symoff, nsyms, stroff, strsize)) = self.symtab else {
+            bail!("Missing Mach-O LC_SYMTAB.");
+        };
+        let strtab = self
+            .bytes
+            .get(stroff..stroff + strsize)
+            .ok_or_else(|| anyhow!("Mach-O string table is outside the file."))?;
+        let text = self.section("__TEXT,__text", true)?;
+        let target = symbol.as_bytes();
+
+        for index in 0..nsyms {
+            let entry = symoff + index * 16;
+            if entry + 16 > self.bytes.len() {
+                break;
+            }
+            let n_type = self.bytes[entry + 4];
+            if (n_type & 0x0e) != 0x0e {
+                continue;
+            }
+            let n_strx = read_u32(self.bytes, entry).unwrap_or(0) as usize;
+            let Some(rest) = strtab.get(n_strx..) else {
+                continue;
+            };
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if &rest[..end] == target {
+                let addr = read_u64(self.bytes, entry + 8)
+                    .ok_or_else(|| anyhow!("Invalid Mach-O symbol value."))?;
+                let rel = addr
+                    .checked_sub(text.address)
+                    .ok_or_else(|| anyhow!("Symbol {symbol} is outside __TEXT,__text."))?;
+                return Ok(text.range.start + rel as usize);
+            }
+        }
+        bail!("Missing Mach-O symbol {symbol}.");
     }
 
     pub fn section(&self, name: &str, executable: bool) -> Result<Section> {

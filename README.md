@@ -6,6 +6,8 @@ Fenice downloads the latest Phoenix desktop build from Discord's own update serv
 
 It can also leave Phoenix to Discord: the **Stable Client** tab patches the stable Discord client so it switches *itself* to Phoenix (see [Switching the stable client](#switching-the-stable-client)), without Fenice downloading anything.
 
+On iOS there's no update server to lean on, so the **IPA** tab takes a different route: point it at a decrypted stable Discord `.ipa` and it patches the app to boot its bundled Phoenix past the access experiment and Nitro gate (see [Patching an iOS IPA](#patching-an-ios-ipa)).
+
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Installs to | `/Applications` | `%LOCALAPPDATA%\Programs\Discord Phoenix`, plus a Start Menu shortcut | `~/.local/share/discord-phoenix`, plus a `.desktop` entry |
@@ -46,6 +48,19 @@ Discord replaces these files when it updates the module or Phoenix, so re-run th
 | `core.asar` patched in | `~/Library/Application Support/discord` | `%LOCALAPPDATA%\Discord` (user data and switch flag in `%APPDATA%\discord`) | `~/.config/discord`, or the Flatpak (`~/.var/app/com.discordapp.Discord`) or snap equivalent |
 | Quitting Discord | AppleScript quit | Ends its processes (closing the window only hides it in the tray) | SIGTERM, then a kill after 12 seconds |
 | Reopening Discord | `open -a Discord` | `Update.exe --processStart Discord.exe` | `discord` on `PATH` (or the usual install folders), `flatpak run`, or the snap |
+
+## Patching an iOS IPA
+
+Recent stable Discord iOS builds bundle the Phoenix host (`PhoenixFatClient.framework`, the same Rust client as desktop) but only boot it once you pass a server-side rollout and a Nitro check — otherwise the native launcher stays on React Native and shows the "Get Nitro" screen. The **IPA** tab patches a decrypted `.ipa` so it always boots Phoenix, with the access gate already open.
+
+Pick a decrypted `.ipa` (from a tool like a decrypter — App Store IPAs are FairPlay-encrypted and won't work) and Fenice repackages it with two Mach-Os patched:
+
+- **`PhoenixFatClient`** gets the same access-gate patch Fenice applies everywhere else, so the function that checks the dated `…-phoenix-app-access` experiments returns true and Phoenix itself drops the Nitro gate.
+- **`DiscordExtensionShared`** has its `phoenixLaunchClient` getter overwritten to return `"phoenix"`, so `DCDPhoenixLaunchManager` takes its normal launch path into the bundled Phoenix instead of falling back to React Native. (`"phoenix"` is a 7-byte Swift *small string*, returned inline in registers — no allocation, so the patch is just a short `movz`/`movk` stub ending in `ret`.)
+
+The main `Discord` executable is left untouched; every other entry in the archive is copied across without recompressing.
+
+Patching invalidates the bundle's code signature, so the output `.ipa` is **unsigned**. Install it with a sideloading tool that re-signs for your device — TrollStore, Sideloadly, or AltStore.
 
 ## Running on macOS
 

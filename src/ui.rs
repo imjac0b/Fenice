@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui::{
-    Animation, AnimationExt as _, App, ClickEvent, Context, FocusHandle, Hsla, Image, ImageFormat, SharedString, Task,
-    Window, WindowAppearance, actions, div, img, prelude::*, px, relative, rgb,
+    Animation, AnimationExt as _, App, ClickEvent, Context, FocusHandle, Hsla, Image, ImageFormat, PathPromptOptions,
+    SharedString, Task, Window, WindowAppearance, actions, div, img, prelude::*, px, relative, rgb,
 };
 
 use crate::client_mod;
 use crate::installer::{self, Cancel, Cancelled};
+use crate::ipa_patch::{self, Patched};
 use crate::manifest::{self, Release};
 use crate::platform::{self, Arch};
 use crate::self_update::{self, AppRelease};
@@ -46,6 +47,7 @@ impl Installed {
 enum ActiveTab {
     Phoenix,
     StableClient,
+    Ipa,
 }
 
 #[derive(Clone, PartialEq)]
@@ -62,12 +64,20 @@ enum Message {
     Done(anyhow::Result<(Release, Vec<PathBuf>)>),
 }
 
+enum IpaMessage {
+    Progress(String, Option<f32>),
+    Done(anyhow::Result<Patched>),
+}
+
 pub struct Fenice {
     arch: Arch,
     active_tab: ActiveTab,
     latest: Option<Release>,
     installed: Option<Installed>,
     stable: stable_patch::Status,
+    /// The IPA chosen on the IPA tab, and the patched IPA once written.
+    ipa_input: Option<PathBuf>,
+    ipa_output: Option<PathBuf>,
     phase: Phase,
     cancel: Option<Cancel>,
     updating_self: bool,
@@ -87,6 +97,8 @@ impl Fenice {
             latest: None,
             installed: None,
             stable: stable_patch::status(),
+            ipa_input: None,
+            ipa_output: None,
             phase: Phase::Idle,
             cancel: None,
             updating_self: false,
@@ -373,6 +385,141 @@ impl Fenice {
         }
     }
 
+    /// Opens a file picker to choose the stable Discord `.ipa` to patch.
+    fn choose_ipa(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            if let Some(path) = picked {
+                let _ = this.update(cx, |this, cx| {
+                    this.ipa_input = Some(path);
+                    this.ipa_output = None;
+                    if !this.is_busy() {
+                        this.phase = Phase::Idle;
+                    }
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    /// Prompts for an output path, then patches the chosen IPA's Phoenix framework in the background.
+    fn patch_ipa(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(input) = self.ipa_input.clone() else {
+            return;
+        };
+        let directory = input.parent().map(|parent| parent.to_owned()).unwrap_or_default();
+        let suggested = suggested_output_name(&input);
+        let path_receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let output = match path_receiver.await {
+                Ok(Ok(Some(path))) => path,
+                _ => return,
+            };
+
+            let cancel = Cancel::default();
+            if this
+                .update(cx, |this, cx| {
+                    this.phase = Phase::Working { status: "Reading the IPA…".into(), fraction: None };
+                    this.cancel = Some(cancel.clone());
+                    this.ipa_output = None;
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+            let worker_input = input.clone();
+            let worker_output = output.clone();
+            let worker_cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let last = std::cell::RefCell::new((String::new(), -1.0f32, Instant::now()));
+                let report = |status: String, fraction: Option<f32>| {
+                    // Only pass on visible changes, so the UI isn't flooded while repackaging.
+                    let mut last = last.borrow_mut();
+                    let value = fraction.unwrap_or(-1.0);
+                    if status != last.0
+                        || (value - last.1).abs() >= 0.005
+                        || last.2.elapsed() >= Duration::from_millis(250)
+                    {
+                        let _ = sender.unbounded_send(IpaMessage::Progress(status.clone(), fraction));
+                        *last = (status, value, Instant::now());
+                    }
+                };
+                let result = ipa_patch::patch_ipa(&worker_input, &worker_output, &worker_cancel, &report);
+                let _ = sender.unbounded_send(IpaMessage::Done(result));
+            });
+
+            while let Some(message) = receiver.next().await {
+                let finished = this.update(cx, |this, cx| {
+                    let done = match message {
+                        IpaMessage::Progress(status, fraction) => {
+                            if this.is_busy() {
+                                this.phase = Phase::Working { status: status.into(), fraction };
+                            }
+                            false
+                        }
+                        IpaMessage::Done(result) => {
+                            this.cancel = None;
+                            this.phase = match result {
+                                Ok(patched) => {
+                                    let sites = patched.gate_sites;
+                                    let launcher = if patched.forced_launch {
+                                        "launcher forced to Phoenix"
+                                    } else {
+                                        "launcher unchanged (symbol not found)"
+                                    };
+                                    this.ipa_output = Some(patched.output);
+                                    Phase::Finished(
+                                        format!(
+                                            "Patched {sites} access site{}, {launcher}. The IPA is unsigned — sign it with a sideloading tool (TrollStore, Sideloadly, AltStore), then install it.",
+                                            if sites == 1 { "" } else { "s" }
+                                        )
+                                        .into(),
+                                    )
+                                }
+                                Err(error) if error.is::<Cancelled>() => Phase::Idle,
+                                Err(error) => Phase::Failed(format!("{error:#}").into()),
+                            };
+                            true
+                        }
+                    };
+                    cx.notify();
+                    done
+                });
+                if !matches!(finished, Ok(false)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn reveal_ipa_output(&mut self, cx: &mut Context<Self>) {
+        if let Some(output) = &self.ipa_output
+            && let Err(error) = platform::reveal(output)
+        {
+            self.phase = Phase::Failed(format!("Could not show the IPA: {error}").into());
+            cx.notify();
+        }
+    }
+
     fn update_fenice(&mut self, release: AppRelease, cx: &mut Context<Self>) {
         if self.updating_self {
             return;
@@ -553,6 +700,15 @@ fn small_button(
     }
 }
 
+/// Suggests a name for the patched IPA, derived from the input's file name.
+fn suggested_output_name(input: &std::path::Path) -> String {
+    let stem = input.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+    match stem {
+        Some(stem) if !stem.is_empty() => format!("{stem}-phoenix.ipa"),
+        _ => "Discord-phoenix.ipa".to_owned(),
+    }
+}
+
 impl Fenice {
     fn status_summary(&self) -> (SharedString, SharedString) {
         match &self.phase {
@@ -664,7 +820,14 @@ impl Fenice {
                 .border_color(if active { theme.accent } else { gpui::transparent_black() })
                 .hover(move |this| this.text_color(theme.text))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = target;
+                    if this.active_tab != target {
+                        this.active_tab = target;
+                        // Phase is shared across tabs; clear a finished/failed banner so it doesn't
+                        // follow the user from one tab to another.
+                        if !this.is_busy() {
+                            this.phase = Phase::Idle;
+                        }
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -679,6 +842,7 @@ impl Fenice {
             .border_color(theme.card)
             .child(tab("tab-phoenix", "Phoenix", ActiveTab::Phoenix))
             .child(tab("tab-stable", "Stable Client", ActiveTab::StableClient))
+            .child(tab("tab-ipa", "IPA", ActiveTab::Ipa))
     }
 
     fn render_status_card(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1044,6 +1208,215 @@ impl Fenice {
             })
     }
 
+    fn render_ipa_tab(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.is_busy();
+        let working = matches!(self.phase, Phase::Working { .. });
+        let input_name = self
+            .ipa_input
+            .as_ref()
+            .map(|path| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+
+        let (title, title_color, detail) = match (&self.phase, &input_name) {
+            (Phase::Working { status, .. }, _) => ("Working…", theme.text, status.to_string()),
+            (Phase::Finished(msg), _) => ("Patched", theme.success, msg.to_string()),
+            (Phase::Failed(msg), _) => ("Failed", theme.failure, msg.to_string()),
+            (_, None) => (
+                "Patch a Discord IPA",
+                theme.text,
+                "Choose a decrypted stable Discord .ipa to unlock Phoenix.".to_owned(),
+            ),
+            (_, Some(_)) => (
+                "Ready to patch",
+                theme.text,
+                "Patch PhoenixFatClient and save a new .ipa.".to_owned(),
+            ),
+        };
+
+        // The primary action: cancel while working, else choose a file or patch the chosen one.
+        let primary = if working {
+            button(
+                "ipa-cancel",
+                "Cancel",
+                ButtonStyle::Plain,
+                self.cancel.is_some(),
+                theme,
+                cx.listener(|this, _, _, cx| this.cancel(cx)),
+            )
+            .into_any_element()
+        } else if self.ipa_input.is_none() {
+            button(
+                "ipa-choose",
+                "Choose IPA…",
+                ButtonStyle::Prominent,
+                !busy,
+                theme,
+                cx.listener(|this, _, _, cx| this.choose_ipa(cx)),
+            )
+            .into_any_element()
+        } else {
+            button(
+                "ipa-patch",
+                "Patch…",
+                ButtonStyle::Prominent,
+                !busy,
+                theme,
+                cx.listener(|this, _, _, cx| this.patch_ipa(cx)),
+            )
+            .into_any_element()
+        };
+
+        let progress_bar = match &self.phase {
+            Phase::Working { fraction: Some(fraction), .. } => Some(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(theme.track)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .h_full()
+                            .rounded_full()
+                            .bg(theme.accent)
+                            .w(relative(fraction.clamp(0., 1.))),
+                    ),
+            ),
+            _ => None,
+        };
+
+        let row = |label: &'static str, right: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .w_full()
+                .py(px(6.))
+                .px(px(2.))
+                .border_b_1()
+                .border_color(theme.card)
+                .child(div().flex_none().text_color(theme.secondary).child(label))
+                .child(right)
+        };
+        let value = |text: String| div().font_weight(gpui::FontWeight::MEDIUM).child(text).into_any_element();
+
+        let input_cell = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if input_name.is_some() { theme.text } else { theme.secondary })
+                    .truncate()
+                    .min_w_0()
+                    .child(input_name.clone().unwrap_or_else(|| "None".into())),
+            )
+            .child(
+                div().flex_none().child(small_button(
+                    "ipa-change",
+                    if input_name.is_some() { "Change…" } else { "Choose…" },
+                    ButtonStyle::Plain,
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.choose_ipa(cx)),
+                )),
+            )
+            .into_any_element();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w_full()
+                    .px_4()
+                    .py(px(14.))
+                    .rounded_lg()
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(title_color)
+                                            .child(title),
+                                    )
+                                    .child(div().text_xs().text_color(theme.secondary).child(detail)),
+                            )
+                            .child(div().flex_none().child(primary)),
+                    )
+                    .children(progress_bar),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(theme.card)
+                    .text_sm()
+                    .child(row("IPA", input_cell))
+                    .child(row("Patches", value("Phoenix access gate (arm64)".into())))
+                    .when_some(self.ipa_output.as_ref(), |this, output| {
+                        let name = output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        this.child(row(
+                            "Output",
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .truncate()
+                                        .min_w_0()
+                                        .child(name),
+                                )
+                                .child(
+                                    div().flex_none().child(small_button(
+                                        "ipa-reveal",
+                                        REVEAL_LABEL,
+                                        ButtonStyle::Plain,
+                                        true,
+                                        theme,
+                                        cx.listener(|this, _, _, cx| this.reveal_ipa_output(cx)),
+                                    )),
+                                )
+                                .into_any_element(),
+                        ))
+                    }),
+            )
+    }
+
     fn render_self_update(&self, theme: Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let release = cx.try_global::<FeniceUpdate>()?.0.clone()?;
         let label = if self.updating_self {
@@ -1149,6 +1522,9 @@ impl Render for Fenice {
             })
             .when(self.active_tab == ActiveTab::StableClient, |this| {
                 this.child(self.render_stable_tab(theme, cx))
+            })
+            .when(self.active_tab == ActiveTab::Ipa, |this| {
+                this.child(self.render_ipa_tab(theme, cx))
             })
             .child(div().flex_1())
             .children(self.render_self_update(theme, cx))

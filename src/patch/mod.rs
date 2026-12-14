@@ -119,10 +119,18 @@ pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<Vec<usize>> {
                 bail!("Phoenix host Mach-O architecture does not match {}.", arch.name());
             }
             let code = macho.section("__TEXT,__text", true)?;
+            // Desktop Rust builds keep read-only data (including the experiment name strings) in
+            // __TEXT,__const. The iOS Phoenix framework uses a dedicated __RODATA segment instead.
+            let rodata = ["__TEXT,__const", "__RODATA,__const"]
+                .into_iter()
+                .find_map(|name| macho.section(name, false).ok())
+                .ok_or_else(|| {
+                    anyhow!("Missing Mach-O read-only data section (__TEXT,__const or __RODATA,__const).")
+                })?;
             let macho = std::rc::Rc::new(macho);
             let decoder = macho.clone();
             Image {
-                rodata: macho.section("__TEXT,__const", false)?,
+                rodata,
                 data_segments: macho.data_segments.clone(),
                 relocations: Vec::new(),
                 decode_pointer: Box::new(move |value| decoder.decode_pointer(value)),
@@ -183,6 +191,38 @@ pub fn patch(bytes: &mut [u8], arch: Arch) -> Result<Vec<usize>> {
         offsets.push(offset);
     }
     Ok(offsets)
+}
+
+/// Patches `DiscordExtensionShared.framework` on iOS so `NSUserDefaults.phoenixLaunchClient`
+/// always returns `"phoenix"`, causing the outer `Discord` app to launch `PhoenixFatClient`
+/// on startup instead of falling back to React Native (which gates the switch behind Nitro).
+pub fn patch_ios_launch_gate(bytes: &mut [u8]) -> Result<usize> {
+    // Swift small-string representation of `"phoenix"` (7 bytes) returned in (x0, x1):
+    //   mov  x0, #0x6870
+    //   movk x0, #0x656f, lsl #16
+    //   movk x0, #0x696e, lsl #32
+    //   movk x0, #0x78, lsl #48
+    //   mov  x1, #-0x1900000000000000   (0xe700_0000_0000_0000)
+    //   ret
+    const RETURN_PHOENIX: [u8; 24] = [
+        0x00, 0x0e, 0x8d, 0xd2, 0xe0, 0xad, 0xac, 0xf2, 0xc0, 0x2d, 0xcd, 0xf2, 0x00, 0x0f, 0xe0,
+        0xf2, 0x01, 0xe0, 0xfc, 0xd2, 0xc0, 0x03, 0x5f, 0xd6,
+    ];
+    const SYMBOL: &str = "_$sSo14NSUserDefaultsC20ExtensionCommonSwiftE19phoenixLaunchClientSSSgvgZ";
+
+    let offset = {
+        let macho = macho::MachO::parse(bytes)?;
+        if macho.machine != Arch::Arm64.macho_machine() {
+            bail!("DiscordExtensionShared Mach-O architecture is not arm64.");
+        }
+        macho.find_symbol_offset(SYMBOL)?
+    };
+    let end = offset + RETURN_PHOENIX.len();
+    if end > bytes.len() {
+        bail!("phoenixLaunchClient getter is outside the Mach-O file.");
+    }
+    bytes[offset..end].copy_from_slice(&RETURN_PHOENIX);
+    Ok(offset)
 }
 
 fn experiment_slots(bytes: &[u8], image: &Image, experiment: &str) -> Result<Option<HashSet<u64>>> {

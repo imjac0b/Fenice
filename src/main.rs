@@ -2,6 +2,7 @@
 
 mod client_mod;
 mod installer;
+mod ipa_patch;
 mod manifest;
 mod notify;
 mod package;
