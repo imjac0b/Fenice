@@ -197,32 +197,77 @@ impl<'a> Pe<'a> {
                     high = middle;
                 }
             }
-            if found == 0 {
-                bail!("Phoenix host experiment reference has no function boundary.");
+            if found > 0 {
+                let index = found - 1;
+                let mut begin = at(index * entry_size);
+                let unwind_or_end = at(index * entry_size + 4);
+                let mut end = if self.machine == ARM64 {
+                    begin + self.arm64_function_length(unwind_or_end)?
+                } else {
+                    unwind_or_end
+                };
+                if reference.end - self.image_base <= end as u64 {
+                    if self.machine == X64 {
+                        (begin, end) = self.primary_x64(begin, end, at(index * entry_size + 8))?;
+                    }
+                    let start = self.image_base + begin as u64;
+                    if start < code.address
+                        || self.image_base + end as u64 > code_end
+                        || begin as usize + patch_size > end as usize
+                    {
+                        bail!("Phoenix host experiment reference is outside a patchable function.");
+                    }
+                    return Ok((start - code.address) as usize);
+                }
+                if self.machine == X64 {
+                    let gap_end = if found < count {
+                        at(found * entry_size) as u64
+                    } else {
+                        code_end - self.image_base
+                    };
+                    return self.x64_leaf_function(&code, end as u64, gap_end, reference, patch_size);
+                }
+            } else if self.machine == X64 {
+                let gap_start = code.address - self.image_base;
+                let gap_end = if count > 0 { at(0) as u64 } else { code_end - self.image_base };
+                return self.x64_leaf_function(&code, gap_start, gap_end, reference, patch_size);
             }
-            let index = found - 1;
-            let mut begin = at(index * entry_size);
-            let unwind_or_end = at(index * entry_size + 4);
-            let mut end = if self.machine == ARM64 {
-                begin + self.arm64_function_length(unwind_or_end)?
-            } else {
-                unwind_or_end
-            };
-            if reference.end - self.image_base > end as u64 {
-                bail!("Phoenix host experiment reference has no function boundary.");
-            }
-            if self.machine == X64 {
-                (begin, end) = self.primary_x64(begin, end, at(index * entry_size + 8))?;
-            }
-            let start = self.image_base + begin as u64;
-            if start < code.address
-                || self.image_base + end as u64 > code_end
-                || begin as usize + patch_size > end as usize
-            {
-                bail!("Phoenix host experiment reference is outside a patchable function.");
-            }
-            Ok((start - code.address) as usize)
+            bail!("Phoenix host experiment reference has no function boundary.")
         }))
+    }
+
+    /// Windows x64 omits `.pdata` unwind entries for leaf functions (e.g. tail-calling experiment
+    /// wrappers that never touch `rsp`). Locate the 16-byte-aligned leaf start preceded by `int3`
+    /// (`0xCC`) padding inside the `.pdata` gap `[gap_start, gap_end)`.
+    fn x64_leaf_function(
+        &self,
+        code: &Section,
+        gap_start: u64,
+        gap_end: u64,
+        reference: CodeRange,
+        patch_size: usize,
+    ) -> Result<usize> {
+        let code_rva = code.address - self.image_base;
+        let ref_start = reference.start - self.image_base;
+        let ref_end = reference.end - self.image_base;
+        if ref_start < gap_start || ref_end > gap_end || ref_start < code_rva {
+            bail!("Phoenix host experiment reference has no function boundary.");
+        }
+        let code_bytes = &self.bytes[code.range.clone()];
+        let mut cand = ref_start & !15;
+        while cand >= gap_start && cand >= code_rva {
+            let off = (cand - code_rva) as usize;
+            let preceded_by_pad = cand == gap_start || (off > 0 && code_bytes[off - 1] == 0xCC);
+            if preceded_by_pad && code_bytes.get(off).is_some_and(|&b| b != 0xCC) {
+                if cand + patch_size as u64 > ref_end {
+                    bail!("Phoenix host experiment reference is outside a patchable function.");
+                }
+                return Ok(off);
+            }
+            let Some(prev) = cand.checked_sub(16) else { break };
+            cand = prev;
+        }
+        bail!("Phoenix host experiment reference has no function boundary.")
     }
 }
 

@@ -82,7 +82,7 @@ pub struct CoreAsar {
 }
 
 /// What Fenice knows about the stable client's switch state, for the UI.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Distribution {
     Phoenix,
     App,
@@ -107,6 +107,8 @@ pub struct Status {
     pub launcher: Option<Distribution>,
     /// A switch Fenice has queued but the client hasn't completed yet.
     pub pending: Option<Distribution>,
+    /// Whether a client-installed Phoenix host is present, and whether its access gate is patched.
+    pub phoenix_host_patched: Option<bool>,
 }
 
 /// Reads the full stable-client status.
@@ -115,7 +117,11 @@ pub fn status() -> Status {
     let patched = core.as_ref().is_some_and(|core| is_patched(&core.path));
     let launcher = core.as_ref().and_then(|core| launcher_distribution(&core.install));
     let pending = core.as_ref().and_then(|core| pending_switch(&core.install));
-    Status { core, patched, launcher, pending }
+    let phoenix_host_patched = core
+        .as_ref()
+        .and_then(|core| installed_phoenix_dir(&core.install))
+        .map(|phoenix| phoenix.join(GATE_MARKER).exists());
+    Status { core, patched, launcher, pending, phoenix_host_patched }
 }
 
 /// True when the live `core.asar` already carries Fenice's driver.
@@ -182,22 +188,31 @@ pub fn unpatch() -> Result<()> {
     Ok(())
 }
 
-/// Queues a switch to `target`: patches `core.asar` if needed and writes the flag the driver reads.
-/// When switching to Phoenix, Fenice also removes the Phoenix host's account/Nitro access gate (the
-/// same host patch Fenice applies when it installs Phoenix) so the switched client isn't blocked
-/// behind "Get Nitro". The caller then (re)launches Discord so the client performs the switch.
+/// Queues a switch to `target`: for Phoenix, patches `core.asar` if needed, removes the Phoenix
+/// host's account/Nitro access gate when already downloaded, and writes the flag the driver reads.
+/// For stable (`App`), updates `launcher_settings.toml` directly because Phoenix does not load
+/// Electron's `core.asar` driver. The caller then (re)launches Discord.
 pub fn request_switch(target: Distribution) -> Result<()> {
-    patch()?;
     let core = locate().context("Discord (stable) isn't installed.")?;
-    if target == Distribution::Phoenix {
-        // Best effort: if the client hasn't downloaded Phoenix yet, the host is patched on the next
-        // switch once it exists. Fenice never downloads Phoenix here.
-        patch_phoenix_host(&core.install)?;
+    if target == Distribution::App {
+        set_launcher_distribution(&core.install, Distribution::App)?;
+        let _ = fs::remove_file(flag_path(&core.install));
+        return Ok(());
     }
+    patch()?;
+    // Best effort: if the client hasn't downloaded Phoenix yet, Fenice offers to patch the host
+    // once it appears on disk. Fenice never downloads Phoenix here.
+    patch_phoenix_host(&core.install)?;
     let flag = flag_path(&core.install);
     fs::create_dir_all(flag.parent().context("No Discord user-data folder.")?)?;
     fs::write(&flag, target.key()).context("Could not queue the switch.")?;
     Ok(())
+}
+
+/// Patches the client-installed Phoenix host's access gate if a Phoenix install is present.
+pub fn patch_installed_phoenix() -> Result<bool> {
+    let core = locate().context("Discord (stable) isn't installed.")?;
+    patch_phoenix_host(&core.install)
 }
 
 /// Removes the account/Nitro access gate from the client-installed Phoenix host, reusing Fenice's
@@ -301,10 +316,12 @@ fn phoenix_host_exe(phoenix: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Launches the stable Discord launcher (which runs the injected driver).
+/// Launches the stable Discord launcher (which reads `launcher_settings.toml` and runs either
+/// the stable Electron client or Phoenix).
 ///
 /// - macOS: `/Applications/Discord.app`, which loads the real app from the patched user-data folder.
-/// - Windows: Squirrel's `Update.exe --processStart Discord.exe`, else the launcher executable.
+/// - Windows: `%LOCALAPPDATA%\Discord\Discord.exe` (the launcher that honours `launcher_settings.toml`),
+///   falling back to Squirrel's legacy `Update.exe --processStart Discord.exe` or the active app exe.
 /// - Linux: `flatpak run` / the snap for those installs, else the first `discord` launcher found.
 pub fn open_discord() -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -317,16 +334,23 @@ pub fn open_discord() -> Result<()> {
         use std::process::Command;
         let install = located_install();
         let root = &install.root;
+        // Prefer the root `Discord.exe` launcher over legacy `Update.exe`: on modern installs both
+        // exist, and only `Discord.exe` reads `launcher_settings.toml` to launch `phoenix-*`.
+        let launcher = root.join("Discord.exe");
+        if launcher.is_file() {
+            Command::new(&launcher).current_dir(root).spawn()?;
+            return Ok(());
+        }
         let update = root.join("Update.exe");
         if update.is_file() {
             Command::new(&update).args(["--processStart", "Discord.exe"]).current_dir(root).spawn()?;
             return Ok(());
         }
-        let launcher = Some(root.join("Discord.exe"))
+        let app_exe = active_app_dir(root)
+            .map(|dir| dir.join("Discord.exe"))
             .filter(|path| path.is_file())
-            .or_else(|| Some(active_app_dir(root)?.join("Discord.exe")).filter(|path| path.is_file()))
             .context("Could not find Discord's launcher. Open Discord yourself to finish.")?;
-        Command::new(&launcher).current_dir(launcher.parent().unwrap_or(root)).spawn()?;
+        Command::new(&app_exe).current_dir(app_exe.parent().unwrap_or(root)).spawn()?;
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -411,7 +435,8 @@ fn quit_discord_processes() {
     let roots: Vec<PathBuf> = installs()
         .into_iter()
         .flat_map(|install| [install.root, install.user_data])
-        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path.exists())
+        .map(|path| normalize_for_match(&path))
         .collect();
     let own = sysinfo::get_current_pid().ok();
     let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
@@ -440,7 +465,8 @@ fn quit_discord_processes() {
                 if LINUX_PROCESS_NAMES.iter().any(|known| name == *known) {
                     return true;
                 }
-                roots.iter().any(|root| exe.starts_with(root))
+                let normalized = normalize_for_match(exe);
+                roots.iter().any(|root| normalized.starts_with(root))
             })
             .map(|(pid, _)| *pid)
             .collect()
@@ -474,6 +500,25 @@ fn quit_discord_processes() {
             std::thread::sleep(Duration::from_millis(500));
             return;
         }
+    }
+}
+
+/// Normalizes a path for prefix comparison against `sysinfo::Process::exe()`.
+/// On Windows, `Path::canonicalize()` returns `\\?\C:\...` verbatim paths while `sysinfo` returns
+/// normal `C:\...` paths, so `starts_with` would never match without stripping `\\?\` and
+/// lowercasing.
+#[cfg(not(target_os = "macos"))]
+fn normalize_for_match(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
     }
 }
 
@@ -599,6 +644,41 @@ fn launcher_distribution(install: &Install) -> Option<Distribution> {
         // The launcher defaults to the stable app when the key is absent or anything else.
         _ => Some(Distribution::App),
     }
+}
+
+/// Updates `launcher_settings.toml` directly so the launcher starts `target` on next launch.
+fn set_launcher_distribution(install: &Install, target: Distribution) -> Result<()> {
+    let path = [&install.user_data, &install.root]
+        .iter()
+        .map(|dir| dir.join("launcher_settings.toml"))
+        .find(|path| path.is_file());
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let replacement = format!("distribution = \"{}\"", target.key());
+    let mut replaced = false;
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("distribution")
+                && rest.trim_start().starts_with('=')
+            {
+                replaced = true;
+                replacement.clone()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    if !replaced {
+        lines.push(replacement);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    fs::write(&path, out).with_context(|| format!("Could not update {}.", path.display()))?;
+    Ok(())
 }
 
 /// A switch Fenice has queued that the client hasn't completed (the flag file still exists).
@@ -801,5 +881,32 @@ mod tests {
         // Idempotent: a second run is a no-op via the marker, not a failed re-scan.
         assert!(patch_phoenix_host(&install).unwrap());
         println!("gate patched OK");
+    }
+
+    #[test]
+    fn set_launcher_distribution_updates_existing_file() {
+        let dir = std::env::temp_dir().join(format!("fenice-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("launcher_settings.toml");
+        fs::write(&settings, "# comment\ndistribution = \"phoenix\"\nother = \"value\"\n").unwrap();
+        let install = Install { root: dir.clone(), user_data: dir.join("missing"), kind: InstallKind::Native };
+
+        assert_eq!(launcher_distribution(&install), Some(Distribution::Phoenix));
+        set_launcher_distribution(&install, Distribution::App).unwrap();
+        assert_eq!(launcher_distribution(&install), Some(Distribution::App));
+        let text = fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("# comment"));
+        assert!(text.contains("distribution = \"app\""));
+        assert!(text.contains("other = \"value\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_matches_verbatim_and_plain_windows_paths() {
+        let root = normalize_for_match(Path::new(r"\\?\C:\Users\Jacob\AppData\Local\Discord"));
+        let exe = normalize_for_match(Path::new(r"c:\users\jacob\appdata\local\discord\app-1.0.9273\Discord.exe"));
+        assert!(exe.starts_with(&root), "{exe:?} should start with {root:?}");
     }
 }

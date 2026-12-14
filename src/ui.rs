@@ -364,12 +364,42 @@ impl Fenice {
         }
         self.phase = Phase::Working { status: "Removing the Fenice patch…".into(), fraction: None };
         cx.notify();
-        let task = cx.background_executor().spawn(async move { stable_patch::unpatch() });
+        let task = cx.background_executor().spawn(async move {
+            stable_patch::quit_discord()?;
+            stable_patch::unpatch()
+        });
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.phase = match result {
                     Ok(()) => Phase::Finished("Patch removed. Reopen Discord to apply.".into()),
+                    Err(error) => Phase::Failed(format!("{error:#}").into()),
+                };
+                this.refresh_installed();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Patches the client-downloaded Phoenix host's access gate and launches Discord.
+    fn patch_stable_phoenix(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.phase = Phase::Working { status: "Patching the Phoenix host…".into(), fraction: None };
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            stable_patch::quit_discord()?;
+            let patched = stable_patch::patch_installed_phoenix()?;
+            stable_patch::open_discord()?;
+            anyhow::Ok(patched)
+        });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.phase = match result {
+                    Ok(true) => Phase::Finished("Phoenix host patched. Discord is reopening.".into()),
+                    Ok(false) => Phase::Finished("Discord is reopening.".into()),
                     Err(error) => Phase::Failed(format!("{error:#}").into()),
                 };
                 this.refresh_installed();
@@ -827,6 +857,9 @@ impl Fenice {
                         if !this.is_busy() {
                             this.phase = Phase::Idle;
                         }
+                        if target == ActiveTab::StableClient {
+                            this.stable = stable_patch::status();
+                        }
                     }
                     cx.notify();
                 }))
@@ -1055,33 +1088,42 @@ impl Fenice {
         let patched = self.stable.patched;
         let on_phoenix = self.stable.launcher == Some(Distribution::Phoenix);
         let pending = self.stable.pending;
+        let needs_host_patch = self.stable.phoenix_host_patched == Some(false);
 
-        let (title, title_color, detail) = match (&self.phase, installed, pending, on_phoenix) {
-            (Phase::Working { status, .. }, ..) => ("Working…", theme.text, status.to_string()),
-            (Phase::Failed(msg), ..) => ("Failed", theme.failure, msg.to_string()),
-            (_, false, ..) => (
-                "Discord (stable) not found",
-                theme.text,
-                "Install the stable Discord desktop client first.".to_owned(),
-            ),
-            (_, _, Some(_), _) => (
-                "Switch pending",
-                theme.text,
-                "Open Discord to finish.".to_owned(),
-            ),
-            (_, _, None, true) => (
-                "On Phoenix",
-                theme.success,
-                "The launcher starts Discord Phoenix.".to_owned(),
-            ),
-            (_, _, None, false) => (
-                "Stable client",
-                theme.text,
-                "Unlock Discord's own switch to Phoenix.".to_owned(),
-            ),
-        };
+        let (title, title_color, detail) =
+            match (&self.phase, installed, pending, on_phoenix, needs_host_patch) {
+                (Phase::Working { status, .. }, ..) => ("Working…", theme.text, status.to_string()),
+                (Phase::Failed(msg), ..) => ("Failed", theme.failure, msg.to_string()),
+                (_, false, ..) => (
+                    "Discord (stable) not found",
+                    theme.text,
+                    "Install the stable Discord desktop client first.".to_owned(),
+                ),
+                (_, _, Some(_), ..) => (
+                    "Switch pending",
+                    theme.text,
+                    "Open Discord to finish.".to_owned(),
+                ),
+                (_, _, None, true, true) => (
+                    "Phoenix host needs patching",
+                    theme.text,
+                    "Patch the downloaded Phoenix host to remove the Nitro gate, then reopen Discord."
+                        .to_owned(),
+                ),
+                (_, _, None, true, false) => (
+                    "On Phoenix",
+                    theme.success,
+                    "The launcher starts Discord Phoenix.".to_owned(),
+                ),
+                (_, _, None, false, _) => (
+                    "Stable client",
+                    theme.text,
+                    "Unlock Discord's own switch to Phoenix.".to_owned(),
+                ),
+            };
 
-        // The primary action: open Discord to finish a pending switch, else toggle the distribution.
+        // The primary action: open Discord to finish a pending switch, patch an unpatched Phoenix
+        // host once Discord downloads it, else toggle the distribution.
         let primary: Option<gpui::AnyElement> = if !installed {
             None
         } else if pending.is_some() {
@@ -1093,6 +1135,18 @@ impl Fenice {
                     !busy,
                     theme,
                     cx.listener(|this, _, _, cx| this.open_discord(cx)),
+                )
+                .into_any_element(),
+            )
+        } else if on_phoenix && needs_host_patch {
+            Some(
+                button(
+                    "stable-patch-host",
+                    "Patch & open Phoenix",
+                    ButtonStyle::Prominent,
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.patch_stable_phoenix(cx)),
                 )
                 .into_any_element(),
             )
@@ -1186,6 +1240,12 @@ impl Fenice {
                             "Launcher starts",
                             value(if on_phoenix { "Discord Phoenix".into() } else { "Stable Discord".into() }),
                         ))
+                        .when_some(self.stable.phoenix_host_patched, |this, host_patched| {
+                            this.child(row(
+                                "Phoenix host",
+                                value(if host_patched { "Patched".into() } else { "Not patched".into() }),
+                            ))
+                        })
                         .child(row(
                             "Fenice patch",
                             value(if patched { "Applied".into() } else { "Not applied".into() }),
