@@ -11,8 +11,10 @@
 //! and repack it, keeping a `.fenice-backup` of the original so the patch can be reverted and so we
 //! can detect whether the live file is Fenice's or a fresh one Discord dropped in on update.
 //!
-//! No re-signing is needed: the module lives under `~/Library/Application Support/discord`, outside
-//! the code-signed `/Applications/Discord.app`, which is only the launcher.
+//! No re-signing is needed: the module lives in the client's own data folder (on macOS
+//! `~/Library/Application Support/discord`, outside the code-signed `/Applications/Discord.app`,
+//! which is only the launcher; on Windows `%LOCALAPPDATA%\Discord`; on Linux `~/.config/discord`,
+//! or its Flatpak/snap equivalent).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,9 +54,31 @@ if(s===\"selected\"||s===\"unchanged\"){{try{{fs.unlinkSync(f)}}catch(e){{}}L(\"
     )
 }
 
+/// One place a stable Discord install can live. `root` holds the launcher's `app-<version>` folders
+/// (or, on Linux, bare `<version>` folders) with the `modules` inside; `user_data` is Electron's
+/// `app.getPath("userData")`, where the injected driver reads its flag and the client keeps
+/// `launcher_settings.toml` and its own Phoenix downloads. They're the same folder everywhere except
+/// Windows, where Squirrel installs under `%LOCALAPPDATA%\Discord` and user data is in `%APPDATA%`.
+#[derive(Clone)]
+pub struct Install {
+    root: PathBuf,
+    user_data: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    kind: InstallKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum InstallKind {
+    Native,
+    Flatpak,
+    Snap,
+}
+
 /// A single `core.asar` on disk, located under the active Discord install.
 pub struct CoreAsar {
     pub path: PathBuf,
+    install: Install,
 }
 
 /// What Fenice knows about the stable client's switch state, for the UI.
@@ -89,12 +113,9 @@ pub struct Status {
 pub fn status() -> Status {
     let core = locate();
     let patched = core.as_ref().is_some_and(|core| is_patched(&core.path));
-    Status {
-        core,
-        patched,
-        launcher: launcher_distribution(),
-        pending: pending_switch(),
-    }
+    let launcher = core.as_ref().and_then(|core| launcher_distribution(&core.install));
+    let pending = core.as_ref().and_then(|core| pending_switch(&core.install));
+    Status { core, patched, launcher, pending }
 }
 
 /// True when the live `core.asar` already carries Fenice's driver.
@@ -157,63 +178,79 @@ pub fn unpatch() -> Result<()> {
         let rebuilt = archive.repack_with_bundle(stripped.as_bytes())?;
         write_atomic(&core.path, &rebuilt)?;
     }
-    let _ = fs::remove_file(flag_path());
+    let _ = fs::remove_file(flag_path(&core.install));
     Ok(())
 }
 
 /// Queues a switch to `target`: patches `core.asar` if needed and writes the flag the driver reads.
 /// When switching to Phoenix, Fenice also removes the Phoenix host's account/Nitro access gate (the
-/// same Mach-O patch Fenice applies when it installs Phoenix) so the switched client isn't blocked
+/// same host patch Fenice applies when it installs Phoenix) so the switched client isn't blocked
 /// behind "Get Nitro". The caller then (re)launches Discord so the client performs the switch.
 pub fn request_switch(target: Distribution) -> Result<()> {
     patch()?;
+    let core = locate().context("Discord (stable) isn't installed.")?;
     if target == Distribution::Phoenix {
         // Best effort: if the client hasn't downloaded Phoenix yet, the host is patched on the next
         // switch once it exists. Fenice never downloads Phoenix here.
-        patch_phoenix_host()?;
+        patch_phoenix_host(&core.install)?;
     }
-    let flag = flag_path();
+    let flag = flag_path(&core.install);
     fs::create_dir_all(flag.parent().context("No Discord user-data folder.")?)?;
     fs::write(&flag, target.key()).context("Could not queue the switch.")?;
     Ok(())
 }
 
 /// Removes the account/Nitro access gate from the client-installed Phoenix host, reusing Fenice's
-/// Mach-O patcher and re-signer. Returns whether a Phoenix host was found to patch. A marker file
-/// keeps it idempotent: the gate patch clobbers the very code the patcher scans for, so re-running
-/// it on an already-patched host would fail to find the gate — the marker says it's already done.
-pub fn patch_phoenix_host() -> Result<bool> {
-    let Some(app) = installed_phoenix_app() else {
+/// own patcher (Mach-O + re-sign on macOS, PE on Windows, ELF on Linux). Returns whether a Phoenix
+/// host was found to patch. A marker file keeps it idempotent: the gate patch clobbers the very
+/// code the patcher scans for, so re-running it on an already-patched host would fail to find the
+/// gate — the marker says it's already done.
+pub fn patch_phoenix_host(install: &Install) -> Result<bool> {
+    let Some(phoenix) = installed_phoenix_dir(install) else {
         return Ok(false);
     };
+    // The marker lives in the `phoenix-<version>` folder, never inside the app: on macOS a file
+    // under Contents/ that isn't in the code signature's seal makes the bundle look tampered.
+    let marker = phoenix.join(GATE_MARKER);
+    if marker.exists() {
+        return Ok(true);
+    }
+
     #[cfg(target_os = "macos")]
-    {
-        // The marker lives beside the .app, never inside it: a file under Contents/ that isn't in
-        // the code signature's seal makes macOS reject the bundle as tampered.
-        let marker = app.with_file_name(".fenice-gate-patched");
-        if marker.exists() {
-            return Ok(true);
-        }
-        let exe = macos_phoenix_exe(&app).context("Phoenix host executable is missing.")?;
-        let mut bytes = fs::read(&exe).context("Could not read the Phoenix host.")?;
-        crate::patch::patch(&mut bytes, crate::platform::host_arch())
-            .context("Could not patch the Phoenix host's access gate.")?;
-        fs::write(&exe, &bytes).context("Could not write the patched Phoenix host.")?;
-        crate::sign::resign(&app).context("Could not re-sign the patched Phoenix host.")?;
-        let _ = fs::write(&marker, b"");
-        Ok(true)
-    }
+    let (exe, app) = {
+        let Some(app) = macos_phoenix_app(&phoenix) else {
+            return Ok(false);
+        };
+        (macos_phoenix_exe(&app).context("Phoenix host executable is missing.")?, app)
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        Ok(false)
-    }
+    let Some(exe) = phoenix_host_exe(&phoenix) else {
+        return Ok(false);
+    };
+
+    let mut bytes = fs::read(&exe).context("Could not read the Phoenix host.")?;
+    crate::patch::patch(&mut bytes, crate::platform::host_arch())
+        .context("Could not patch the Phoenix host's access gate.")?;
+    fs::write(&exe, &bytes).context("Could not write the patched Phoenix host.")?;
+    #[cfg(target_os = "macos")]
+    crate::sign::resign(&app).context("Could not re-sign the patched Phoenix host.")?;
+    let _ = fs::write(&marker, b"");
+    Ok(true)
 }
 
-/// The `Discord.app` bundle of the newest client-installed Phoenix build, if present.
-fn installed_phoenix_app() -> Option<PathBuf> {
-    let phoenix = newest_versioned(&discord_user_data()?, "phoenix-")?;
-    fs::read_dir(&phoenix)
+/// Marks a `phoenix-<version>` folder whose host Fenice has already patched.
+const GATE_MARKER: &str = ".fenice-gate-patched";
+
+/// The newest client-installed `phoenix-<version>` folder. The client keeps it in user data; the
+/// install root is checked too in case a platform's launcher keeps its downloads there.
+fn installed_phoenix_dir(install: &Install) -> Option<PathBuf> {
+    newest_versioned(&install.user_data, "phoenix-").or_else(|| newest_versioned(&install.root, "phoenix-"))
+}
+
+/// The `Discord.app` bundle inside a client-installed Phoenix folder on macOS.
+#[cfg(target_os = "macos")]
+fn macos_phoenix_app(phoenix: &Path) -> Option<PathBuf> {
+    fs::read_dir(phoenix)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -230,23 +267,103 @@ fn macos_phoenix_exe(app: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Launches the stable Discord launcher (which runs the injected driver). On macOS the launcher is
-/// `/Applications/Discord.app`; it loads the real app from the user-data folder Fenice patched.
+/// File names the Phoenix host executable goes by on Windows and Linux.
+#[cfg(not(target_os = "macos"))]
+const PHOENIX_HOST_NAMES: &[&str] = if cfg!(windows) {
+    &["DiscordDevelopment.exe", "Discord Phoenix.exe", "DiscordPhoenix.exe", "Discord.exe"]
+} else {
+    &["DiscordDevelopment", "discord-phoenix", "DiscordPhoenix", "Discord"]
+};
+
+/// The Phoenix host executable inside a client-installed Phoenix folder on Windows or Linux: the
+/// shallowest file with a known host name, searching a few levels down (the package may nest it
+/// under `files/` or `bin/`).
+#[cfg(not(target_os = "macos"))]
+fn phoenix_host_exe(phoenix: &Path) -> Option<PathBuf> {
+    let mut level = vec![phoenix.to_path_buf()];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for dir in &level {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            for name in PHOENIX_HOST_NAMES {
+                if let Some(found) = entries.iter().find(|path| {
+                    path.is_file() && path.file_name().is_some_and(|file| file.eq_ignore_ascii_case(name))
+                }) {
+                    return Some(found.clone());
+                }
+            }
+            next.extend(entries.into_iter().filter(|path| path.is_dir()));
+        }
+        level = next;
+    }
+    None
+}
+
+/// Launches the stable Discord launcher (which runs the injected driver).
+///
+/// - macOS: `/Applications/Discord.app`, which loads the real app from the patched user-data folder.
+/// - Windows: Squirrel's `Update.exe --processStart Discord.exe`, else the launcher executable.
+/// - Linux: `flatpak run` / the snap for those installs, else the first `discord` launcher found.
 pub fn open_discord() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("/usr/bin/open").args(["-a", "Discord"]).spawn()?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        bail!("Patching the stable Discord client is only supported on macOS for now.")
+        use std::process::Command;
+        let install = located_install();
+        let root = &install.root;
+        let update = root.join("Update.exe");
+        if update.is_file() {
+            Command::new(&update).args(["--processStart", "Discord.exe"]).current_dir(root).spawn()?;
+            return Ok(());
+        }
+        let launcher = Some(root.join("Discord.exe"))
+            .filter(|path| path.is_file())
+            .or_else(|| Some(active_app_dir(root)?.join("Discord.exe")).filter(|path| path.is_file()))
+            .context("Could not find Discord's launcher. Open Discord yourself to finish.")?;
+        Command::new(&launcher).current_dir(launcher.parent().unwrap_or(root)).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let install = located_install();
+        let candidates: &[(&str, &[&str])] = match install.kind {
+            InstallKind::Flatpak => &[("flatpak", &["run", "com.discordapp.Discord"])],
+            InstallKind::Snap => &[("/snap/bin/discord", &[]), ("snap", &["run", "discord"])],
+            InstallKind::Native => &[
+                ("discord", &[]),
+                ("/usr/bin/discord", &[]),
+                ("/usr/share/discord/Discord", &[]),
+                ("/opt/discord/Discord", &[]),
+                ("/usr/lib/discord/Discord", &[]),
+                ("/usr/lib64/discord/Discord", &[]),
+            ],
+        };
+        for (program, args) in candidates {
+            match std::process::Command::new(program).args(*args).spawn() {
+                Ok(mut child) => {
+                    // Reap the launcher when it exits so it doesn't linger as a zombie.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).with_context(|| format!("Could not start {program}.")),
+            }
+        }
+        bail!("Could not find Discord's launcher. Open Discord yourself to finish.")
     }
 }
 
 /// Gracefully quits a running Discord (stable or Phoenix) and waits for it to exit, so Fenice can
 /// patch its files without touching a live, memory-mapped binary. A graceful quit lets Discord tear
-/// down cleanly (e.g. leave a call) rather than a hard kill.
+/// down cleanly (e.g. leave a call) rather than a hard kill, where the platform allows one.
 pub fn quit_discord() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -271,29 +388,152 @@ pub fn quit_discord() -> Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        bail!("Patching the stable Discord client is only supported on macOS for now.")
+        quit_discord_processes();
+        Ok(())
+    }
+}
+
+/// Executable names a running stable or client-installed Phoenix Discord goes by on Linux, where
+/// the stable app usually lives outside the user-data folder (`/usr/share/discord`, `/opt/discord`,
+/// a Flatpak or a snap), so matching on the install folder alone would miss it.
+#[cfg(target_os = "linux")]
+const LINUX_PROCESS_NAMES: &[&str] = &["Discord", "DiscordDevelopment", "discord-phoenix", "DiscordPhoenix"];
+
+/// Ends every Discord process: on Windows those running from the install or user-data folders
+/// (a hard kill, as Windows has no graceful signal and closing the window only hides Discord in the
+/// tray), on Linux also any process with a Discord executable name (SIGTERM first, so Electron can
+/// shut down cleanly, then a kill for any that outlive the wait).
+#[cfg(not(target_os = "macos"))]
+fn quit_discord_processes() {
+    use std::time::{Duration, Instant};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+
+    let roots: Vec<PathBuf> = installs()
+        .into_iter()
+        .flat_map(|install| [install.root, install.user_data])
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let own = sysinfo::get_current_pid().ok();
+    let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_processes(refresh));
+
+    let running = |system: &System| -> Vec<Pid> {
+        system
+            .processes()
+            .iter()
+            .filter(|(pid, process)| {
+                if Some(**pid) == own {
+                    return false;
+                }
+                let Some(exe) = process.exe() else {
+                    #[cfg(target_os = "linux")]
+                    return LINUX_PROCESS_NAMES.iter().any(|name| process.name() == *name);
+                    #[cfg(not(target_os = "linux"))]
+                    return false;
+                };
+                let name = exe.file_name().unwrap_or_default();
+                // Squirrel's updater may be mid-update; leave it alone.
+                if name.eq_ignore_ascii_case("Update.exe") {
+                    return false;
+                }
+                #[cfg(target_os = "linux")]
+                if LINUX_PROCESS_NAMES.iter().any(|known| name == *known) {
+                    return true;
+                }
+                roots.iter().any(|root| exe.starts_with(root))
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    };
+
+    let pids = running(&system);
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        if let Some(process) = system.process(*pid)
+            && process.kill_with(sysinfo::Signal::Term).is_none()
+        {
+            process.kill();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, refresh);
+        let left = running(&system);
+        if left.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            for pid in &left {
+                if let Some(process) = system.process(*pid) {
+                    process.kill();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            return;
+        }
     }
 }
 
 /// Finds the `core.asar` of the newest installed `discord_desktop_core` module in the active
 /// stable Discord install, or `None` when the stable client isn't installed.
 pub fn locate() -> Option<CoreAsar> {
-    let root = discord_user_data()?;
-    // The launcher records the running build in install-state/app.toml ("next = \"0.0.427\"").
-    // Fall back to the newest app-* folder when that file is missing.
-    let app_dir = active_app_dir(&root)?;
-    let modules = app_dir.join("modules");
-    let core_module = newest_versioned(&modules, "discord_desktop_core-")?;
-    let path = core_module.join("discord_desktop_core").join("core.asar");
-    path.is_file().then_some(CoreAsar { path })
+    installs().into_iter().find_map(|install| {
+        // The launcher records the running build in install-state/app.toml ("next = \"0.0.427\"").
+        // Fall back to the newest app-* (or, on Linux, bare-version) folder when that's missing.
+        let modules = active_app_dir(&install.root)?.join("modules");
+        // Modules are `discord_desktop_core-<n>/discord_desktop_core` on macOS and Windows, and
+        // plain `discord_desktop_core` on Linux.
+        let module = newest_versioned(&modules, "discord_desktop_core-")
+            .map(|dir| dir.join("discord_desktop_core"))
+            .unwrap_or_else(|| modules.join("discord_desktop_core"));
+        let path = module.join("core.asar");
+        path.is_file().then_some(CoreAsar { path, install })
+    })
 }
 
-/// `~/Library/Application Support/discord` (the stable channel's user-data folder).
-fn discord_user_data() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("discord"))
+/// The install `locate()` finds, else the platform's usual one (for launching Discord).
+#[cfg(not(target_os = "macos"))]
+fn located_install() -> Install {
+    locate()
+        .map(|core| core.install)
+        .or_else(|| installs().into_iter().next())
+        .expect("every platform has at least one install location")
+}
+
+/// Where the stable channel can be installed, most common first.
+///
+/// - macOS: `~/Library/Application Support/discord`.
+/// - Windows: Squirrel under `%LOCALAPPDATA%\Discord` with user data in `%APPDATA%\discord`, or
+///   everything in `%APPDATA%\discord`.
+/// - Linux: `~/.config/discord` (deb, tar.gz, AUR), then the Flatpak and snap sandboxes.
+fn installs() -> Vec<Install> {
+    let Some(config) = dirs::config_dir() else {
+        return Vec::new();
+    };
+    let user_data = config.join("discord");
+    let same = |dir: PathBuf, kind: InstallKind| Install { root: dir.clone(), user_data: dir, kind };
+    let mut installs = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        installs.push(Install { root: local.join("Discord"), user_data: user_data.clone(), kind: InstallKind::Native });
+    }
+    installs.push(same(user_data, InstallKind::Native));
+    #[cfg(target_os = "linux")]
+    if let Some(home) = dirs::home_dir() {
+        installs.push(same(
+            home.join(".var/app/com.discordapp.Discord/config/discord"),
+            InstallKind::Flatpak,
+        ));
+        installs.push(same(home.join("snap/discord/current/.config/discord"), InstallKind::Snap));
+    }
+    installs
 }
 
 /// The `app-<version>` folder the launcher currently runs, else the highest-versioned one present.
+/// Linux installs name the folder by the bare version (`0.0.76`) instead.
 fn active_app_dir(root: &Path) -> Option<PathBuf> {
     if let Ok(text) = fs::read_to_string(root.join("install-state").join("app.toml"))
         && let Some(version) = toml_root_string(&text, "next")
@@ -303,14 +543,15 @@ fn active_app_dir(root: &Path) -> Option<PathBuf> {
             return Some(dir);
         }
     }
-    newest_versioned(root, "app-")
+    newest_versioned(root, "app-").or_else(|| newest_versioned(root, ""))
 }
 
-/// The child of `dir` named `<prefix><a.b.c>` with the highest numeric version.
+/// The child folder of `dir` named `<prefix><a.b.c>` with the highest numeric version.
 fn newest_versioned(dir: &Path, prefix: &str) -> Option<PathBuf> {
     fs::read_dir(dir)
         .ok()?
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             let version = name.strip_prefix(prefix)?;
@@ -343,14 +584,16 @@ fn backup_path(core: &Path) -> PathBuf {
     core.with_extension("asar.fenice-backup")
 }
 
-/// The flag file the injected driver reads; `app.getPath("userData")` is the Discord root.
-fn flag_path() -> PathBuf {
-    discord_user_data().unwrap_or_default().join("fenice-switch")
+/// The flag file the injected driver reads, in `app.getPath("userData")`.
+fn flag_path(install: &Install) -> PathBuf {
+    install.user_data.join(MARKER)
 }
 
 /// The distribution the launcher is set to start next, from `launcher_settings.toml`.
-fn launcher_distribution() -> Option<Distribution> {
-    let text = fs::read_to_string(discord_user_data()?.join("launcher_settings.toml")).ok()?;
+fn launcher_distribution(install: &Install) -> Option<Distribution> {
+    let text = [&install.user_data, &install.root]
+        .iter()
+        .find_map(|dir| fs::read_to_string(dir.join("launcher_settings.toml")).ok())?;
     match toml_root_string(&text, "distribution").as_deref() {
         Some("phoenix") => Some(Distribution::Phoenix),
         // The launcher defaults to the stable app when the key is absent or anything else.
@@ -359,8 +602,8 @@ fn launcher_distribution() -> Option<Distribution> {
 }
 
 /// A switch Fenice has queued that the client hasn't completed (the flag file still exists).
-fn pending_switch() -> Option<Distribution> {
-    match fs::read_to_string(flag_path()).ok()?.trim() {
+fn pending_switch(install: &Install) -> Option<Distribution> {
+    match fs::read_to_string(flag_path(install)).ok()?.trim() {
         "phoenix" => Some(Distribution::Phoenix),
         "app" => Some(Distribution::App),
         _ => None,
@@ -550,12 +793,13 @@ mod tests {
     #[test]
     #[ignore]
     fn patch_host() {
-        let app = installed_phoenix_app().expect("client-installed Phoenix present");
-        println!("phoenix app: {}", app.display());
-        assert!(patch_phoenix_host().unwrap(), "a Phoenix host was patched");
-        assert!(app.with_file_name(".fenice-gate-patched").exists(), "marker written");
+        let install = locate().expect("stable Discord is installed").install;
+        let phoenix = installed_phoenix_dir(&install).expect("client-installed Phoenix present");
+        println!("phoenix: {}", phoenix.display());
+        assert!(patch_phoenix_host(&install).unwrap(), "a Phoenix host was patched");
+        assert!(phoenix.join(GATE_MARKER).exists(), "marker written");
         // Idempotent: a second run is a no-op via the marker, not a failed re-scan.
-        assert!(patch_phoenix_host().unwrap());
-        println!("gate patched + re-signed OK");
+        assert!(patch_phoenix_host(&install).unwrap());
+        println!("gate patched OK");
     }
 }
