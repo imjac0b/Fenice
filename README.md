@@ -22,6 +22,15 @@ It can also leave Phoenix to Discord: the **Stable Client** tab patches the stab
 
 The patch and the signing step are ports of [Vendicated/DiscordPhoenixPatcher](https://github.com/Vendicated/DiscordPhoenixPatcher) and its [PR #5](https://github.com/Vendicated/DiscordPhoenixPatcher/pull/5).
 
+## Client mod
+
+Fenice can inject a native client mod (`libfenice_mod`) into the Phoenix build, adding a **FENICE** section inside Discord's own Settings and a hot-loadable plugin system. Inject or re-inject it from the **Phoenix** tab (it applies to Phoenix only).
+
+- A **FENICE** section (Plugins, Console & Logs) appears in Discord Settings. Open it any time with `⌘⇧F` (`Ctrl+Shift+F` on Windows/Linux), or reload all plugins with `⌘⇧R`.
+- Plugins live in `~/Library/Application Support/Fenice/plugins` (macOS), `~/.local/share/Fenice/plugins` (Linux), or `%LOCALAPPDATA%\Fenice\plugins` (Windows). Drop a compiled `.dylib` / `.so` / `.dll` in and Fenice hot-loads it within ~1.5 s — no Discord restart. A few starter plugins ship with Fenice.
+
+See [PLUGINS.md](PLUGINS.md) for the plugin API and how to write one.
+
 ## Switching the stable client
 
 The stable Discord desktop client now ships with a built-in switch to Phoenix, but it's gated behind a server-side rollout and a Nitro requirement. The **Stable Client** tab unlocks it on your machine, so Discord fetches and runs Phoenix through its own updater — Fenice never downloads Phoenix itself.
@@ -31,8 +40,6 @@ The stable Discord desktop client now ships with a built-in switch to Phoenix, b
 - **Switch back to stable** points the launcher back at the stable app, and **Remove** restores the original `core.asar`.
 
 Discord replaces these files when it updates the module or Phoenix, so re-run the switch if it stops working. macOS only for now.
-
-The **Client Mod** controls live on the **Phoenix** tab, since the mod only applies to Phoenix.
 
 ## Running on macOS
 
